@@ -79,11 +79,14 @@ void UartLink::poll(uint32_t now_ms) {
 void UartLink::handleFrame(const FrameParser::Frame& f, uint32_t now_ms) {
     switch (f.type) {
         case MsgType::Status: {
+            // len kontrolü: v1 (3 bayt) veya bozuk Status sessizce reddedilir
             if (f.len != sizeof(StatusPayload)) return;
             StatusPayload s{};
             std::memcpy(&s, f.payload, sizeof(s));
             system_ok_ = s.system_ok;
             error_code_ = s.error_code;
+            mega_pan_deg_ = s.pan_deg;
+            mega_tilt_deg_ = s.tilt_deg;
             last_status_ms_ = now_ms;
             have_status_ = true;
             ++status_count_;

@@ -82,7 +82,8 @@ RPi tarafı `TurretController` şu an hem ASCII `<M:pan,tilt>` hem binary protok
 | `src/trigger.h` | `TriggerServo` | Servo tetik; donanımsal max 800ms basılı kalma sınırı; emniyet süzgecinden geçmeden ateş yok. (Ad `Trigger` OLAMAZ: MsgType::Trigger enumeratörüyle çakışır) |
 | `test/test_protocol/test_frame_parser.cpp` | 5 Unity testi | Geçerli çerçeve, CRC ret, çöp sonrası resync, timeout reset, aşırı len ret. ⚠️ Windows'ta gcc yok → `pio test -e native` şimdilik koşmuyor (beyin Catch2 testleri aynı kodu doğruluyor) |
 
-Ortak protokol: `ortak/protocol/ProtocolDef.h` (arkadaşın dosyası, değiştirilmedi) + `ortak/protocol/FrameParser.h` (yeni: header-resync + CRC + timeout parser + buildFrame; heap yok, Arduino+PC uyumlu)
+Ortak protokol: `ortak/protocol/ProtocolDef.h` (**v2**: StatusPayload'a pan_deg/tilt_deg açı geri beslemesi eklendi — kapalı döngü nişan için; `SANCAK_PROTO_VERSION 2`) + `ortak/protocol/FrameParser.h` (header-resync + CRC + timeout parser + buildFrame; heap yok, Arduino+PC uyumlu) + `ortak/protocol/StatusBits.h` (error_code bitleri).
+⚠️ `referans/arkadas_repo`'daki ProtocolDef.h kopyası **v1**'dir (Status 3 bayt) — tek kaynak `ortak/`'tur; referans salt-okunur. Beyin, v1 Status'u len kontrolüyle güvenle reddeder (test edildi).
 
 ### Sonraki adımlar (gömülü)
 - [x] Homing rutini (2026-08-06: `homing.h` — TILT→PAN, 3 fazlı, timeout korumalı)

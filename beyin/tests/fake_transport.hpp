@@ -30,11 +30,13 @@ public:
         return true;
     }
 
-    // Mega'dan Status paketi kuyrukla
-    void queueStatus(uint8_t ok, uint16_t err) {
+    // Mega'dan Status paketi kuyrukla (v2: açı geri beslemesi dahil)
+    void queueStatus(uint8_t ok, uint16_t err, float pan_deg = 0.0f, float tilt_deg = 0.0f) {
         StatusPayload s{};
         s.system_ok = ok;
         s.error_code = err;
+        s.pan_deg = pan_deg;
+        s.tilt_deg = tilt_deg;
         uint8_t buf[64];
         const size_t n = FrameParser::buildFrame(
             buf, sizeof(buf), MsgType::Status,
@@ -42,9 +44,35 @@ public:
         rx_.insert(rx_.end(), buf, buf + n);
     }
 
+    // Gönderilen son Aim komutundaki açıyı oku (Mega'nın "anında ulaştığını"
+    // simüle etmek için Status'a geri beslenebilir — gerçekçi kapalı döngü).
+    bool lastCommandedAim(float& pan, float& tilt) {
+        FrameParser p;
+        bool found = false;
+        for (uint8_t b : tx_) {
+            if (p.feed(b, 0)) {
+                if (p.frame().type == MsgType::Aim &&
+                    p.frame().len == sizeof(AimPayload)) {
+                    AimPayload a{};
+                    std::memcpy(&a, p.frame().payload, sizeof(a));
+                    pan = a.pan_deg;
+                    tilt = a.tilt_deg;
+                    found = true;
+                }
+                p.consume();
+            }
+        }
+        return found;
+    }
+
     void queueGarbage() {
         const uint8_t junk[] = {0x00, 0x55, 0x13, 0xAA, 0xFF, 0x42};
         rx_.insert(rx_.end(), junk, junk + sizeof(junk));
+    }
+
+    // Ham bayt enjekte et (sürüm uyumsuzluğu / bozuk çerçeve testleri için)
+    void queueRaw(const uint8_t* data, size_t len) {
+        rx_.insert(rx_.end(), data, data + len);
     }
 
     // Gönderilen baytları Mega gibi çöz: çerçeve tiplerini sırayla döndür,

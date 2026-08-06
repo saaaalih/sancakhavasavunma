@@ -46,6 +46,13 @@ CombatPipeline::StepResult CombatPipeline::step(
     link_.poll(now_ms);
     r.mega_ready = link_.megaReady(now_ms);
 
+    // Kapalı döngü: "mevcut açı" Mega'nın bildirdiği GERÇEK açıdan alınır.
+    // Mega hazır değilse son komut açısı korunur (yedek).
+    if (r.mega_ready) {
+        current_pan_deg_ = link_.megaPanDeg();
+        current_tilt_deg_ = link_.megaTiltDeg();
+    }
+
     // 2) Kare bekçisi (KTR: kamera kopuk/donuksa 500ms'de SafeLock)
     if (frame_valid) {
         last_valid_frame_ms_ = now_ms;
@@ -89,15 +96,22 @@ CombatPipeline::StepResult CombatPipeline::step(
             float pan_cmd = 0.0f, tilt_cmd = 0.0f;
             solveAim(*sel, pan_cmd, tilt_cmd);
             link_.sendAim(pan_cmd, tilt_cmd, sel->distance_m, now_ms);
-            current_pan_deg_ = pan_cmd;
-            current_tilt_deg_ = tilt_cmd;
+            // Mega hazır DEĞİLSE komut açısını yedek olarak sakla (açık döngü
+            // geri dönüşü); hazırsa gerçek açı bir sonraki poll'da güncellenir.
+            if (!r.mega_ready) {
+                current_pan_deg_ = pan_cmd;
+                current_tilt_deg_ = tilt_cmd;
+            }
+            last_cmd_pan_deg_ = pan_cmd;
+            last_cmd_tilt_deg_ = tilt_cmd;
             r.aim_sent = true;
             r.pan_cmd_deg = pan_cmd;
             r.tilt_cmd_deg = tilt_cmd;
         }
     }
 
-    // 7) Tetik: durum makinesi ateş diyor + namlu ATIŞ alanının içinde
+    // 7) Tetik: durum makinesi ateş diyor + namlunun GERÇEK açısı ATIŞ alanında
+    // (kapalı döngü: taretin komut edildiği değil, ulaştığı konum baz alınır)
     const bool fire =
         d.fire && cfg_.geofence.insideFire(current_pan_deg_, current_tilt_deg_);
     if (fire != last_fire_sent_) {

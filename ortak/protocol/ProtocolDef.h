@@ -1,9 +1,15 @@
 #pragma once
 
-// Arduino/ESP32 tarafı için self-contained protokol tanımları.
+// SANCAK ortak protokol tanımları (Mega + Beyin — TEK KAYNAK).
 // Frame:
 //   0x55 0xAA Type(1) Len(1) Payload(N) CRC16(2)  [CRC: H1..Payload dahil]
 // CRC: CRC-16/CCITT-FALSE (poly 0x1021, init 0xFFFF)
+//
+// SÜRÜM 2 (2026-08-06): StatusPayload'a pan_deg/tilt_deg açı geri beslemesi
+// eklendi (kapalı döngü nişan için). Eski (3 baytlık) Status alıcı tarafında
+// len kontrolüyle güvenle reddedilir — sürüm karışıklığı sessiz bozulma yapmaz.
+// NOT: referans/arkadas_repo'daki kopya v1'dir; tek kaynak BU dosyadır.
+#define SANCAK_PROTO_VERSION 2
 
 #include <stdint.h>
 #include <stddef.h>
@@ -36,6 +42,10 @@ struct AimPayload {
 struct StatusPayload {
 	uint8_t system_ok;
 	uint16_t error_code;
+	// v2: gerçek taret açısı (homing referanslı; homing bitmeden anlamsızdır,
+	// beyin yalnızca system_ok=1 iken kullanmalıdır)
+	float pan_deg;
+	float tilt_deg;
 };
 
 struct TriggerPayload {

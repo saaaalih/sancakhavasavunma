@@ -91,6 +91,9 @@ void sendStatus(uint32_t now) {
     s.error_code = safety.errorCode();
     if (sys_state == SysState::Homing) s.error_code |= statusbits::kHomingActive;
     if (sys_state == SysState::Fault) s.error_code |= statusbits::kFault;
+    // v2: açı geri beslemesi (homing referanslı; READY öncesi beyin kullanmaz)
+    s.pan_deg = steppers.panDeg();
+    s.tilt_deg = steppers.tiltDeg();
 
     uint8_t buf[sizeof(StatusPayload) + 6];
     const size_t n = FrameParser::buildFrame(

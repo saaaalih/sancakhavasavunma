@@ -152,6 +152,17 @@ sancak/
 
 ## 8. Oturum Günlüğü
 
+### 2026-08-06 — Oturum 7 (Protokol v2 — kapalı döngü nişan)
+- **`ProtocolDef.h` v2:** StatusPayload'a `pan_deg`/`tilt_deg` eklendi (`SANCAK_PROTO_VERSION 2`).
+  Mega gerçek taret açısını (homing referanslı) 100ms'de bir bildiriyor
+- **Mega:** `sendStatus` açıları `steppers.panDeg()/tiltDeg()`'den dolduruyor
+- **Beyin:** `UartLink::megaPanDeg/TiltDeg` eklendi; len kontrolü v1 (3 bayt) Status'u güvenle reddediyor
+- **CombatPipeline artık KAPALI DÖNGÜ:** "mevcut açı" = Mega'nın bildirdiği gerçek açı (komut değil).
+  Nişan hatası taretin ulaştığı konuma göre; fire-inhibit gerçek açıya göre. Mega hazır değilse son komut yedek
+- Testler 33→**35/35** (kapalı döngü nişan + v1 red testleri eklendi); Mega derlendi; simülasyon çalışıyor
+- **Açık borç kapandı:** açık döngü nişan sorunu çözüldü
+- Not: `referans/arkadas_repo`'daki ProtocolDef v1; tek kaynak `ortak/`
+
 ### 2026-08-06 — Oturum 6 (Combat Pipeline)
 - **Beyin pipeline'ı yazıldı** (görüntü katmanından bağımsız — TargetSnapshot listesi tüketir):
   - `combat_types.hpp`: tipler + PipelineCfg::defaults() (KTR Aşama-3 menzil/öncelik kuralları)

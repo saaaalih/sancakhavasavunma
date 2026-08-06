@@ -52,6 +52,10 @@ public:
     bool estopped() const { return (error_code_ & statusbits::kEstop) != 0; }
     uint16_t errorCode() const { return error_code_; }
     uint32_t statusCount() const { return status_count_; }
+    // v2: Mega'nın bildirdiği gerçek taret açısı (kapalı döngü nişan).
+    // Yalnızca megaReady() iken anlamlıdır (homing öncesi referanssız).
+    float megaPanDeg() const { return mega_pan_deg_; }
+    float megaTiltDeg() const { return mega_tilt_deg_; }
 
 private:
     void sendFrame(uint8_t type, const void* payload, uint8_t len, uint32_t now_ms);
@@ -72,6 +76,8 @@ private:
     uint8_t system_ok_ = 0;
     uint16_t error_code_ = 0;
     uint32_t status_count_ = 0;
+    float mega_pan_deg_ = 0.0f;
+    float mega_tilt_deg_ = 0.0f;
 };
 
 }  // namespace sancak

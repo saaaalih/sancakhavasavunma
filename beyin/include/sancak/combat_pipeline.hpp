@@ -13,16 +13,17 @@ namespace sancak {
 //
 // Görüntü katmanından hedef listesi alır (kamera/YOLO/takip C++'a taşınana
 // kadar simülasyon veya Python köprüsü besler), şunları yapar:
-//   1. UartLink poll (Mega durumu) + kare bekçisi (500ms kare yoksa SafeLock)
+//   1. UartLink poll (Mega durumu + açı geri beslemesi) + kare bekçisi (500ms)
 //   2. CombatStateMachine güncelle → durum + hedef + ateş kararı
 //   3. Seçili hedef için NİŞAN ÇÖZÜMÜ:
 //        piksel sapma → derece  (+ önleme (lead), yerçekimi düşüşü, paralaks)
 //   4. Geofence kelepçe (hareket) + atış alanı kontrolü (fire inhibit)
 //   5. UartLink'e Aim/Trigger gönder + keepalive tick
 //
-// Açık döngü not: Mega'dan açı geri beslemesi henüz yok (StatusPayload'da
-// pozisyon alanı yok — protokol genişletmesi TODO). Bu yüzden "mevcut açı" =
-// son komutlanan açı varsayılır; Mega'nın rampası hedefe zamanla ulaşır.
+// KAPALI DÖNGÜ (v2): "mevcut açı" = Mega'nın Status'ta bildirdiği GERÇEK açı
+// (megaPanDeg/megaTiltDeg). Böylece nişan hatası, taretin gerçekte ulaştığı
+// konuma göre hesaplanır; komut ile gerçek arasındaki gecikme birikmez.
+// Mega hazır değilken (homing/referanssız) son komut açısı yedek olarak tutulur.
 class CombatPipeline {
 public:
     struct StepResult {
@@ -65,8 +66,10 @@ private:
     bool safelock_sent_ = false;
     bool last_fire_sent_ = false;
 
-    float current_pan_deg_ = 0.0f;   // son komutlanan açı (açık döngü)
+    float current_pan_deg_ = 0.0f;   // GERÇEK açı (Mega hazırsa Status'tan; değilse son komut)
     float current_tilt_deg_ = 0.0f;
+    float last_cmd_pan_deg_ = 0.0f;  // son gönderilen komut (telemetri/debug)
+    float last_cmd_tilt_deg_ = 0.0f;
 };
 
 }  // namespace sancak

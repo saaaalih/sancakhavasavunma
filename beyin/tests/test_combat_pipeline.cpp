@@ -18,9 +18,12 @@ struct PipeRig {
     PipeRig() : pipeline(PipelineCfg::defaults(), *link_rig.link) {
         pipeline.setAutonomous(true);
     }
-    // Mega'yı "hazır" yap ve durumu taze tut
+    // Mega'yı "hazır" yap; açı geri beslemesi = son komutlanan açı
+    // (kusursuz/anında ulaşan taret varsayımı — kapalı döngüyü kapatır).
     void megaReadyAt(uint32_t now) {
-        link_rig.fake->queueStatus(1, 0);
+        float pan = 0.0f, tilt = 0.0f;
+        link_rig.fake->lastCommandedAim(pan, tilt);  // henüz komut yoksa 0
+        link_rig.fake->queueStatus(1, 0, pan, tilt);
         link_rig.link->poll(now);
     }
     LinkRig link_rig;
@@ -171,6 +174,42 @@ TEST_CASE("Kare bekcisi: 500ms kare gelmezse SafeLock + Mega'ya bildirim") {
         }
     }
     CHECK(saw_safelock);
+}
+
+TEST_CASE("Kapali dongu: nisan Mega'nin bildirdigi gercek aciya gore hesaplanir") {
+    PipeRig r;
+    // Mega taretin GERÇEKTE 20° sağda olduğunu bildirir (komuttan bağımsız)
+    r.link_rig.fake->queueStatus(1, 0, 20.0f, 5.0f);
+    r.link_rig.link->poll(0);
+    CHECK_THAT(r.link_rig.link->megaPanDeg(), WithinAbs(20.0f, 1e-3f));
+
+    // Hedef tam merkezde (dx=0): komut = mevcut gerçek açı olmalı (0 değil 20)
+    std::vector<TargetSnapshot> t{foeDrone(1, 9.0f, 320.0f, 240.0f)};
+    r.pipeline.step(t, true, 0);   // Searching
+    auto res = r.pipeline.step(t, true, 10);  // Tracking + aim
+    REQUIRE(res.aim_sent);
+    // Merkezdeki hedef için pan komutu ~20° (gerçek açıyı korur), 0 değil
+    CHECK_THAT(res.pan_cmd_deg, WithinAbs(20.0f, 0.1f));
+}
+
+TEST_CASE("v1 (eski) Status paketi reddedilir, cokme yok") {
+    PipeRig r;
+    // v1 formatı: 3 baytlık payload (system_ok=1 + error_code=0), len=3
+    // Elle serileştir (struct hizalamasına güvenme)
+    uint8_t v1_payload[3] = {1, 0, 0};  // ok=1, err=0 (little-endian u16)
+    uint8_t buf[32];
+    const size_t n = FrameParser::buildFrame(buf, sizeof(buf), MsgType::Status,
+                                             v1_payload, sizeof(v1_payload));
+    r.link_rig.fake->queueRaw(buf, n);
+    r.link_rig.link->poll(0);
+    // len != sizeof(StatusPayload v2) → paket yok sayılır, hazır olmaz
+    CHECK(r.link_rig.link->statusCount() == 0);
+    CHECK_FALSE(r.link_rig.link->megaReady(0));
+
+    // Ardından geçerli v2 gelince normal çalışır (parser çökmedi)
+    r.link_rig.fake->queueStatus(1, 0, 0, 0);
+    r.link_rig.link->poll(10);
+    CHECK(r.link_rig.link->megaReady(10));
 }
 
 TEST_CASE("Mega E-Stop bildirirse pipeline SafeLock'a gecer") {
