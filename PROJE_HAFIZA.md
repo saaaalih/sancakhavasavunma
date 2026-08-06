@@ -152,6 +152,16 @@ sancak/
 
 ## 8. Oturum Günlüğü
 
+### 2026-08-06 — Oturum 4 (homing + GitHub)
+- Repo GitHub'a bağlandı ve push edildi: https://github.com/saaaalih/sancakhavasavunma (private)
+- **Homing rutini yazıldı** (`gomulu/src/homing.h`): engellemesiz durum makinesi, TILT→PAN sırası,
+  3 faz (hızlı yaklaş → 3° geri çekil → yavaş hassas yaklaş), eksen başına 20s timeout → FAULT
+- `main.cpp`'ye sistem durum makinesi eklendi: HOMING → READY → FAULT; homing sırasında Aim/Trigger
+  yok sayılır, commsLost homing'i engellemez (açılışta beyin bağlı değil); FAULT reset ister
+- Status error_code yeni bitler: 0x20 = homing aktif, 0x40 = fault
+- StepControl'e homing yardımcıları eklendi: runConstant*/hardStop*/mark*Deg/panSteps-tiltSteps
+- Mega derleme doğrulandı ✅
+
 ### 2026-08-06 — Oturum 3 (ortam kurulumu)
 - **Kararlar:** kod tabanı SIFIRDAN (arkadaşın kodu `referans/` altında salt-okunur, modüller tek tek taşınacak);
   GCS C++ ImGui devam (Rust iptal)

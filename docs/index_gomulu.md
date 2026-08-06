@@ -75,7 +75,8 @@ RPi tarafı `TurretController` şu an hem ASCII `<M:pan,tilt>` hem binary protok
 |---|---|---|
 | `platformio.ini` | env:mega (atmelavr) + env:native (birim test) | AccelStepper + Servo bağımlılıkları; `-I../ortak` ile ortak protokol |
 | `src/config.h` | — | TÜM pinler, adım/derece oranları, hız/ivme, SERT açı limitleri, tetik/haberleşme emniyet süreleri. `TODO(saha)` işaretli kalibrasyon değerleri |
-| `src/main.cpp` | setup/loop + handleFrame + sendStatus | Seri→FrameParser→Aim/Trigger/SafeLock işleme; her döngü: safety.update → hareket/tetik süzgeci → steppers.run → 100ms'de Status telemetrisi |
+| `src/main.cpp` | setup/loop + handleFrame + sendStatus + **SysState (HOMING→READY→FAULT)** | Seri→FrameParser→Aim/Trigger/SafeLock işleme; açılışta homing koşar (Aim/Trigger yok sayılır, commsLost homing'i engellemez); READY'de emniyet süzgeçli normal çalışma; FAULT reset ister. Status error_code bitleri: 0x20=homing aktif, 0x40=fault |
+| `src/homing.h` | `HomingController` | Engellemesiz açılış referanslama. Eksen sırası: TILT→PAN. Faz: ApproachFast (switch'e hızlı) → Backoff (bırakana + 3° geri) → ApproachSlow (150 adım/s hassas) → switch anında `mark*Deg(*_HOME_SWITCH_DEG)`. Eksen başına 20s timeout → Failed (motorlar disable). E-Stop/SafeLock → abort |
 | `src/step_control.h` | `StepControl` | AccelStepper (Pulse/Dir) sarmalayıcı; `moveToDeg` (sert limit kelepçeli), `holdPosition`, `run`, açı okuma. Homing TODO |
 | `src/safety.h` | `Safety` | E-Stop FALLING kesmesi (kalıcı, reset gerekir), 4x limit switch, haberleşme bekçisi (300ms → commsLost), softLock; `fireAllowed()`/`motionAllowed()`/`errorCode()` |
 | `src/trigger.h` | `TriggerServo` | Servo tetik; donanımsal max 800ms basılı kalma sınırı; emniyet süzgecinden geçmeden ateş yok. (Ad `Trigger` OLAMAZ: MsgType::Trigger enumeratörüyle çakışır) |
@@ -84,8 +85,9 @@ RPi tarafı `TurretController` şu an hem ASCII `<M:pan,tilt>` hem binary protok
 Ortak protokol: `ortak/protocol/ProtocolDef.h` (arkadaşın dosyası, değiştirilmedi) + `ortak/protocol/FrameParser.h` (yeni: header-resync + CRC + timeout parser + buildFrame; heap yok, Arduino+PC uyumlu)
 
 ### Sonraki adımlar (gömülü)
-- [ ] Homing rutini (limit switch'e sürerek 0 referansı)
+- [x] Homing rutini (2026-08-06: `homing.h` — TILT→PAN, 3 fazlı, timeout korumalı)
 - [ ] Limit switch'leri kesme tabanlı yap (şu an polled)
+- [ ] `HOMING_DIR_*` yönleri + `*_HOME_SWITCH_DEG` açıları sahada kalibre et (`TODO(saha)`)
 - [ ] Manuel mod (yerel joystick) gerekli mi karar ver — KTR nihai şemada joystick GCS'de
 - [ ] Enable polaritesi + adım/derece oranı sahada doğrula (`TODO(saha)` işaretleri)
 - [ ] MinGW kur → native testler Windows'ta da koşsun

@@ -54,7 +54,26 @@ public:
 
     float panDeg() const { return (float)pan_.currentPosition() / STEPS_PER_DEG_PAN; }
     float tiltDeg() const { return (float)tilt_.currentPosition() / STEPS_PER_DEG_TILT; }
+    long panSteps() const { return pan_.currentPosition(); }
+    long tiltSteps() const { return tilt_.currentPosition(); }
     bool isEnabled() const { return enabled_; }
+
+    // --- Homing yardımcıları (rampasız sabit hız; SADECE homing kullanır) ---
+    // Not: runSpeed() ivme profilini atlar; normal harekette moveToDeg+run kullanılır.
+    void runConstantPan(float steps_per_sec) {
+        pan_.setSpeed(steps_per_sec);
+        pan_.runSpeed();
+    }
+    void runConstantTilt(float steps_per_sec) {
+        tilt_.setSpeed(steps_per_sec);
+        tilt_.runSpeed();
+    }
+    // Anında dur: hız sıfırlanır, hedef = mevcut konum (AccelStepper semantiği).
+    void hardStopPan() { pan_.setCurrentPosition(pan_.currentPosition()); }
+    void hardStopTilt() { tilt_.setCurrentPosition(tilt_.currentPosition()); }
+    // Mevcut mekanik konumu bilinen açı olarak işaretle (homing referansı).
+    void markPanDeg(float deg) { pan_.setCurrentPosition(lroundf(deg * STEPS_PER_DEG_PAN)); }
+    void markTiltDeg(float deg) { tilt_.setCurrentPosition(lroundf(deg * STEPS_PER_DEG_TILT)); }
 
 private:
     // AccelStepper const-correct değil; pozisyon okumak için mutable.

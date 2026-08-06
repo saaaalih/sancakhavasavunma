@@ -5,6 +5,11 @@
  * çerçeveleri (ortak/protocol) uygulamak: step motorları sürmek (Pulse/Dir),
  * tetik servosunu kontrol etmek ve tüm emniyet kilitlerini işletmek.
  *
+ * Sistem durumları:
+ *   HOMING → açılışta eksenler limit switch'lere referanslanır; Aim/Trigger yok sayılır
+ *   READY  → normal çalışma (beyinden komut kabul edilir)
+ *   FAULT  → homing başarısız / E-Stop / SafeLock ile kesinti; RESET gerekir
+ *
  * Mimari ilkeler (KTR):
  *  - Aptal Aktüatör: ateş inisiyatifi asla burada alınmaz; veri akışı kesilirse
  *    tetik kilitlenir (Safety::commsLost).
@@ -18,6 +23,7 @@
 #include "protocol/FrameParser.h"
 
 #include "config.h"
+#include "homing.h"
 #include "safety.h"
 #include "step_control.h"
 #include "trigger.h"
@@ -26,11 +32,19 @@ volatile bool Safety::estop_flag_ = false;
 
 namespace {
 
+enum class SysState : uint8_t { Homing, Ready, Fault };
+
+// Status paketindeki error_code bitleri (Safety::errorCode üstüne):
+constexpr uint16_t ERR_HOMING_ACTIVE = 0x0020;
+constexpr uint16_t ERR_FAULT = 0x0040;
+
 FrameParser parser;
 Safety safety;
 StepControl steppers;
 TriggerServo trigger;
+HomingController homing;
 
+SysState sys_state = SysState::Homing;
 uint32_t last_status_ms = 0;
 
 void handleFrame(const FrameParser::Frame& f, uint32_t now) {
@@ -39,6 +53,8 @@ void handleFrame(const FrameParser::Frame& f, uint32_t now) {
     switch (f.type) {
         case MsgType::Aim: {
             if (f.len != sizeof(AimPayload)) return;
+            // Homing bitmeden açı komutları anlamsız (referans yok) → yok say
+            if (sys_state != SysState::Ready) return;
             AimPayload p;
             memcpy(&p, f.payload, sizeof(p));
             if (safety.motionAllowed()) {
@@ -48,6 +64,7 @@ void handleFrame(const FrameParser::Frame& f, uint32_t now) {
         }
         case MsgType::Trigger: {
             if (f.len != sizeof(TriggerPayload)) return;
+            if (sys_state != SysState::Ready) return;
             TriggerPayload p;
             memcpy(&p, f.payload, sizeof(p));
             trigger.set(p.fire != 0, now);
@@ -74,8 +91,10 @@ void sendStatus(uint32_t now) {
     last_status_ms = now;
 
     StatusPayload s;
-    s.system_ok = safety.fireAllowed() ? 1 : 0;
+    s.system_ok = (sys_state == SysState::Ready && safety.fireAllowed()) ? 1 : 0;
     s.error_code = safety.errorCode();
+    if (sys_state == SysState::Homing) s.error_code |= ERR_HOMING_ACTIVE;
+    if (sys_state == SysState::Fault) s.error_code |= ERR_FAULT;
 
     uint8_t buf[sizeof(StatusPayload) + 6];
     const size_t n = FrameParser::buildFrame(
@@ -92,6 +111,7 @@ void setup() {
     steppers.begin();
     trigger.begin();
     steppers.enable(true);
+    homing.start(millis());
 }
 
 void loop() {
@@ -108,21 +128,47 @@ void loop() {
     // 2. Emniyet güncelle (haberleşme bekçisi dahil)
     safety.update(now);
 
-    // 3. E-Stop / kilit durumunda hareketi durdur
-    if (!safety.motionAllowed()) {
-        steppers.holdPosition();
+    // 3. Sistem durum makinesi
+    switch (sys_state) {
+        case SysState::Homing: {
+            // E-Stop veya SafeLock homing'i keser → FAULT (yarım referansla
+            // devam edilmez; reset ile temiz homing gerekir).
+            // NOT: commsLost homing'i ENGELLEMEZ — açılışta beyin henüz bağlı değil.
+            if (!safety.motionAllowed()) {
+                homing.abort(steppers);
+                sys_state = SysState::Fault;
+                break;
+            }
+            const auto r = homing.update(now, steppers, safety);
+            if (r == HomingController::Result::Done) {
+                steppers.moveToDeg(0.0f, 0.0f);  // park pozisyonuna rampalı git
+                sys_state = SysState::Ready;
+            } else if (r == HomingController::Result::Failed) {
+                steppers.enable(false);  // switch bulunamadı: motorları bırak
+                sys_state = SysState::Fault;
+            }
+            trigger.update(now, false);  // homing sırasında tetik daima kapalı
+            break;
+        }
+
+        case SysState::Ready:
+            if (!safety.motionAllowed()) {
+                steppers.holdPosition();
+            }
+            if (safety.commsLost()) {
+                // Aptal Aktüatör: veri akışı yoksa tetik düşer, taret tutulur
+                steppers.holdPosition();
+            }
+            trigger.update(now, safety.fireAllowed());
+            steppers.run();  // rampalı pulse üretimi
+            break;
+
+        case SysState::Fault:
+            trigger.update(now, false);
+            // Motorlar: E-Stop'ta hold, homing arızasında disable edilmiş durumda.
+            break;
     }
-    if (safety.commsLost()) {
-        // Aptal Aktüatör: veri akışı yoksa tetik düşer, taret olduğu yerde tutulur
-        steppers.holdPosition();
-    }
 
-    // 4. Tetik (emniyet süzgecinden geçerek)
-    trigger.update(now, safety.fireAllowed());
-
-    // 5. Step pulse üretimi (mümkün olduğunca sık)
-    steppers.run();
-
-    // 6. Periyodik durum telemetrisi
+    // 4. Periyodik durum telemetrisi
     sendStatus(now);
 }

@@ -46,6 +46,20 @@ constexpr float PAN_MAX_DEG = 90.0f;
 constexpr float TILT_MIN_DEG = -10.0f;
 constexpr float TILT_MAX_DEG = 45.0f;
 
+// --- Homing (açılış referanslama) ---
+// Her eksen MIN limit switch'ine sürülerek referanslanır.
+// TODO(saha): MIN switch'e doğru gidiş yönünü kablolamaya göre doğrula (+1 veya -1)
+constexpr int8_t HOMING_DIR_PAN = -1;
+constexpr int8_t HOMING_DIR_TILT = -1;
+constexpr float HOMING_SPEED_FAST = 800.0f;   // adım/s — switch'i ararken
+constexpr float HOMING_SPEED_SLOW = 150.0f;   // adım/s — hassas yaklaşma
+constexpr float HOMING_BACKOFF_DEG = 3.0f;    // switch'ten geri çekilme miktarı
+constexpr uint32_t HOMING_TIMEOUT_MS = 20000; // eksen başına üst süre (bulamazsa FAULT)
+// Switch'in tetiklendiği andaki GERÇEK mekanik açı (montaja göre kalibre edilir)
+// TODO(saha): switch'ler tam limit açısına mı monte, ölçüp güncelle
+constexpr float PAN_HOME_SWITCH_DEG = PAN_MIN_DEG;
+constexpr float TILT_HOME_SWITCH_DEG = TILT_MIN_DEG;
+
 // --- Tetik servo ---
 constexpr uint8_t TRIGGER_IDLE_ANGLE = 0;    // TODO(saha): mekanik montaja göre
 constexpr uint8_t TRIGGER_FIRE_ANGLE = 60;   // TODO(saha)
