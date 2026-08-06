@@ -1,0 +1,23 @@
+# Derleme çıktıları
+build/
+.pio/
+*.o
+*.obj
+*.exe
+
+# Python
+.venv/
+__pycache__/
+*.pyc
+
+# IDE
+.vscode/
+.idea/
+
+# Model dosyaları (büyük — ayrıca paylaşılır)
+*.onnx
+*.pt
+
+# OS
+Thumbs.db
+.DS_Store

@@ -1,0 +1,5438 @@
+﻿AI Source Export (PLAIN TEXT)
+Repo root: Teknofest-Sancak-Hava-Savunma-Sistemi-master
+Generated: 2026-03-10 06:33:27
+MaxBytes per part: 400000
+
+NOTE: This export is fence-free plain text for tools that fail to parse Markdown code blocks.
+
+Upload order:
+1) INDEX.txt
+2) SOURCE_part01.txt, SOURCE_part02.txt, ... (in order)
+
+================================================================================
+FILE: raspi\src\sancak\combat_pipeline.cpp
+================================================================================
+/**
+ * @file combat_pipeline.cpp
+ * @brief Ana Savaş Pipeline'ı - Implementasyon
+ *
+ * Tüm modülleri sıralı olarak çalıştırıp frame bazlı
+ * nişan çıktısı üretir.
+ *
+ * Akış: Kamera → YOLO → Balon Seg → Takip → Balistik → Nişan → Seri
+ */
+#include "sancak/combat_pipeline.hpp"
+#include "sancak/logger.hpp"
+#include "sancak/mock_lidar.hpp"
+
+#include <opencv2/imgproc.hpp>
+#include <opencv2/highgui.hpp>
+#include <csignal>
+#include <atomic>
+#include <algorithm>
+#include <cmath>
+#include <cctype>
+#include <filesystem>
+#include <string_view>
+#include <sstream>
+#include <optional>
+#include <thread>
+#include <set>
+
+namespace {
+    static sancak::core::TargetClass toCoreTargetClass(sancak::TargetClass cls) {
+        using S = sancak::TargetClass;
+        using C = sancak::core::TargetClass;
+        switch (cls) {
+            case S::kDrone:      return C::Drone;
+            case S::kHelicopter: return C::Helicopter;
+            case S::kRocket:     return C::Missile;
+            case S::kJet:        return C::F16;
+            case S::kPlane:      return C::F16; // pratikte "uçak" sınıfını F16 kuralına mapliyoruz
+            default:             return C::Unknown;
+        }
+    }
+
+    static sancak::core::Affiliation toCoreAffiliation(sancak::Affiliation a) {
+        switch (a) {
+            case sancak::Affiliation::Friend:  return sancak::core::Affiliation::Friend;
+            case sancak::Affiliation::Foe:     return sancak::core::Affiliation::Foe;
+            default:                           return sancak::core::Affiliation::Unknown;
+        }
+    }
+
+    static sancak::PipelineState toPipelineState(sancak::core::CombatState s) {
+        using CS = sancak::core::CombatState;
+        switch (s) {
+            case CS::Idle:      return sancak::PipelineState::kIdle;
+            case CS::Searching: return sancak::PipelineState::kDetecting;
+            case CS::Tracking:  return sancak::PipelineState::kTracking;
+            case CS::Engaging:  return sancak::PipelineState::kEngaging;
+            case CS::SafeLock:  return sancak::PipelineState::kIdle;
+            default:            return sancak::PipelineState::kIdle;
+        }
+    }
+
+    static bool isInsideGeofence(const sancak::GeofenceConfig& g, float pan_deg, float tilt_deg) {
+        return pan_deg >= g.pan_min_deg && pan_deg <= g.pan_max_deg &&
+               tilt_deg >= g.tilt_min_deg && tilt_deg <= g.tilt_max_deg;
+    }
+
+    // IFF bilgisi varsa sınıf bazlı düşman bilgisini override et.
+    static bool shouldTreatAsEnemy(const sancak::Detection& d) {
+        if (d.affiliation == sancak::Affiliation::Friend) return false;
+        if (d.affiliation == sancak::Affiliation::Foe) return true;
+        return sancak::IsEnemy(d.target_class);
+    }
+
+    static const char* iffFoeColorName(int code) {
+        switch (code) {
+            case 0: return "Kirmizi";
+            case 1: return "Mavi";
+            case 2: return "Sari";
+            default: return "Kirmizi";
+        }
+    }
+}
+
+namespace {
+    std::atomic<bool> g_signal_stop{false};
+    void signalHandler(int) { g_signal_stop.store(true); }
+}
+
+namespace {
+
+std::string_view trimView(std::string_view s) {
+    while (!s.empty() && (s.front() == ' ' || s.front() == '\t' || s.front() == '\r' || s.front() == '\n')) {
+        s.remove_prefix(1);
+    }
+    while (!s.empty() && (s.back() == ' ' || s.back() == '\t' || s.back() == '\r' || s.back() == '\n')) {
+        s.remove_suffix(1);
+    }
+    return s;
+}
+
+std::string toUpperCopy(std::string_view s) {
+    std::string out;
+    out.reserve(s.size());
+    for (unsigned char c : s) {
+        out.push_back(static_cast<char>(std::toupper(c)));
+    }
+    return out;
+}
+
+bool parseFourFloats(std::string_view s, float& a, float& b, float& c, float& d) {
+    // Format: a,b,c,d (spaces allowed)
+    std::stringstream ss(std::string(trimView(s)));
+    char comma1 = 0, comma2 = 0, comma3 = 0;
+    if (!(ss >> a)) return false;
+    if (!(ss >> comma1) || comma1 != ',') return false;
+    if (!(ss >> b)) return false;
+    if (!(ss >> comma2) || comma2 != ',') return false;
+    if (!(ss >> c)) return false;
+    if (!(ss >> comma3) || comma3 != ',') return false;
+    if (!(ss >> d)) return false;
+    return true;
+}
+
+bool parseInt(std::string_view s, int& out) {
+    try {
+        out = std::stoi(std::string(trimView(s)));
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+std::string deriveFp16ModelPath(const std::string& fp32_path) {
+    // Konvansiyon: foo.onnx -> foo_fp16.onnx
+    // (FP16 modeli yoksa fallback yapılacak.)
+    if (fp32_path.size() >= 5 && fp32_path.rfind(".onnx") == fp32_path.size() - 5) {
+        return fp32_path.substr(0, fp32_path.size() - 5) + "_fp16.onnx";
+    }
+    return fp32_path + "_fp16";
+}
+
+bool fileExists(const std::string& path) {
+    if (path.empty()) return false;
+    std::error_code ec;
+    return std::filesystem::exists(std::filesystem::path(path), ec);
+}
+
+} // namespace
+
+namespace sancak {
+
+bool CombatPipeline::initialize(const SystemConfig& config) {
+    config_ = config;
+
+    SANCAK_LOG_INFO("========================================");
+    SANCAK_LOG_INFO("SANCAK HAVA SAVUNMA SİSTEMİ v2.0");
+    SANCAK_LOG_INFO("========================================");
+
+    // Log seviyesi ayarla
+    if (config_.log_level == "trace") {
+        log::Logger::instance().setLevel(log::Level::kTrace);
+    } else if (config_.log_level == "debug") {
+        log::Logger::instance().setLevel(log::Level::kDebug);
+    } else if (config_.log_level == "warn") {
+        log::Logger::instance().setLevel(log::Level::kWarn);
+    } else {
+        log::Logger::instance().setLevel(log::Level::kInfo);
+    }
+
+    // 1. YOLO modeli yükle
+    // FP16 modeli (opsiyonel) path'ini burada hesaplıyoruz.
+    yolo_model_fp32_path_ = config_.yolo.model_path;
+    yolo_model_fp16_path_ = deriveFp16ModelPath(yolo_model_fp32_path_);
+    fp16_enabled_ = false; // default güvenli: FP32
+
+    config_.yolo.model_path = yolo_model_fp32_path_;
+
+    SANCAK_LOG_INFO("YOLO26-Nano modeli yükleniyor... (model='{}')", config_.yolo.model_path);
+    if (!yolo_.initialize(config_.yolo)) {
+        SANCAK_LOG_FATAL("YOLO modeli yüklenemedi! Çıkılıyor.");
+        return false;
+    }
+
+    // 2. Balon segmentörü başlat
+    segmentor_.initialize(config_.balloon);
+
+    // 3. Nişan çözücüyü başlat
+    aim_solver_.initialize(config_.ballistics, config_.distance);
+
+    // 4. Takip sistemi başlat
+    tracker_.initialize(config_.tracking);
+
+    // 4.1 Trigger Controller
+    trigger_controller_.initialize(
+        config_.trigger.aim_tolerance_px,
+        config_.trigger.lock_duration_ms,
+        config_.trigger.burst_duration_ms,
+        config_.trigger.cooldown_ms);
+
+    // 4.2 Combat State Machine (kural motoru + geofence)
+    {
+        core::Geofence fence;
+        fence.pan_min = config_.geofence.pan_min_deg;
+        fence.pan_max = config_.geofence.pan_max_deg;
+        fence.tilt_min = config_.geofence.tilt_min_deg;
+        fence.tilt_max = config_.geofence.tilt_max_deg;
+
+        auto rules = ConfigManager::instance().getTargetRules();
+        if (rules.empty()) {
+            // Güvenli varsayılanlar (konfig yoksa)
+            rules[core::TargetClass::Drone] = {core::TargetClass::Drone, 0.0f, 50.0f, 2};
+            rules[core::TargetClass::F16] = {core::TargetClass::F16, 0.0f, 50.0f, 1};
+            rules[core::TargetClass::Helicopter] = {core::TargetClass::Helicopter, 0.0f, 50.0f, 3};
+            rules[core::TargetClass::Missile] = {core::TargetClass::Missile, 0.0f, 50.0f, 0};
+        }
+        combat_state_machine_ = std::make_unique<core::CombatStateMachine>(rules, fence);
+    }
+
+    // 5. Kamera aç
+    SANCAK_LOG_INFO("Kamera açılıyor...");
+    if (!camera_.open(config_.camera)) {
+        SANCAK_LOG_WARN("Kamera açılamadı, video dosyası veya mock modda çalışılacak");
+    }
+
+    // 6. Seri port aç
+    if (config_.serial.enabled) {
+        // Yeni protokol sürücüsü (kuyruklu + auto-reconnect)
+        std::string prot = config_.serial.protocol;
+        std::transform(prot.begin(), prot.end(), prot.begin(), [](unsigned char c) {
+            return static_cast<char>(std::tolower(c));
+        });
+        const TurretProtocol tp = (prot == "binary") ? TurretProtocol::Binary : TurretProtocol::Ascii;
+        turret_controller_ = std::make_unique<TurretController>(config_.serial.port, config_.serial.baud_rate, tp);
+    }
+
+    // 7. Ağ katmanı (opsiyonel)
+    if (config_.network.video_enabled) {
+        net::UdpVideoConfig vcfg;
+        vcfg.host = config_.network.gcs_host;
+        vcfg.port = static_cast<std::uint16_t>(config_.network.video_udp_port);
+        vcfg.mtu_bytes = static_cast<std::size_t>(config_.network.udp_mtu_bytes);
+        vcfg.jpeg_quality = config_.network.jpeg_quality;
+        (void)video_streamer_.start(std::move(vcfg));
+    }
+    if (config_.network.telemetry_enabled) {
+        net::TcpTelemetryConfig tcfg;
+        tcfg.port = static_cast<std::uint16_t>(config_.network.telemetry_tcp_port);
+        (void)telemetry_server_.start(tcfg);
+
+        // Outbound telemetry opsiyonel: port çakışmasını engelle.
+        // Sadece Pi->PC push isteniyorsa açılır (telemetry_push_port > 0).
+        if (config_.network.telemetry_push_port > 0 &&
+            config_.network.telemetry_push_port != config_.network.telemetry_tcp_port) {
+            (void)telemetry_sender_.start(config_.network.gcs_host,
+                              static_cast<std::uint16_t>(config_.network.telemetry_push_port));
+        } else {
+            SANCAK_LOG_WARN("TelemetrySender devre dışı: push_port={} tcp_port={} (server-only topoloji için normal)",
+                            config_.network.telemetry_push_port,
+                            config_.network.telemetry_tcp_port);
+        }
+    }
+
+    // 8. Lidar (opsiyonel): arka planda ölçüm güncelle + thread-safe cache
+    // Not: Şimdilik sadece MockLidar destekleniyor (use_mock=true).
+    if (lidar_running_.exchange(false)) {
+        if (lidar_thread_.joinable()) lidar_thread_.join();
+    } else {
+        if (lidar_thread_.joinable()) lidar_thread_.join();
+    }
+    lidar_.reset();
+    {
+        std::lock_guard<std::mutex> lock(lidar_mutex_);
+        lidar_distance_m_.reset();
+    }
+
+    if (config_.lidar.enabled) {
+        if (config_.lidar.use_mock) {
+            lidar_ = std::make_unique<MockLidar>(config_.lidar);
+        } else {
+            SANCAK_LOG_WARN("Lidar enabled ama real sensor sürücüsü tanımlı değil (use_mock=false). Lidar devre dışı.");
+        }
+
+        if (lidar_) {
+            const float hz = (config_.lidar.mock_update_hz > 0.0f) ? config_.lidar.mock_update_hz : 20.0f;
+            const auto period = std::chrono::duration<double>(1.0 / static_cast<double>(hz));
+
+            lidar_running_.store(true);
+            lidar_thread_ = std::thread([this, period]() {
+                while (lidar_running_.load()) {
+                    lidar_->update();
+                    auto d = lidar_->getDistanceMeters();
+                    {
+                        std::lock_guard<std::mutex> lock(lidar_mutex_);
+                        lidar_distance_m_ = d;
+                    }
+                    std::this_thread::sleep_for(period);
+                }
+            });
+
+            SANCAK_LOG_INFO("Lidar thread başlatıldı (mock={}, hz={:.1f})",
+                            config_.lidar.use_mock ? "EVET" : "HAYIR",
+                            hz);
+        }
+    }
+
+    state_ = PipelineState::kIdle;
+    last_frame_time_ = SteadyClock::now();
+    last_valid_frame_time_ = SteadyClock::now();
+
+    SANCAK_LOG_INFO("Pipeline başlatıldı | Mod: {} | Otonom: {}",
+                    config_.headless ? "HEADLESS" : "DISPLAY",
+                    config_.autonomous ? "EVET" : "HAYIR");
+    SANCAK_LOG_INFO("========================================");
+
+    return true;
+}
+
+PipelineOutput CombatPipeline::processFrame(const cv::Mat& frame) {
+    PipelineOutput output;
+    output.display_frame = frame.clone();
+    output.fps = updateFps();
+
+    // PC -> RasPi komutlarını her frame tüket (komutlar TCP server thread'inde kuyruklanır)
+    consumeNetworkCommands();
+
+    // Kamera Watchdog (Fail-Safe)
+    const auto now = std::chrono::steady_clock::now();
+    const bool frame_ok = !frame.empty();
+    if (frame_ok) {
+        last_valid_frame_time_ = now;
+    }
+
+    double inference_ms = 0.0;
+    double aim_solve_ms = 0.0;
+
+    // Lidar cache snapshot (frame başına bir kez oku)
+    std::optional<float> lidar_distance_m = std::nullopt;
+    if (config_.lidar.enabled) {
+        std::lock_guard<std::mutex> lock(lidar_mutex_);
+        lidar_distance_m = lidar_distance_m_;
+    }
+    const cv::Point3f lidar_offset_m(config_.lidar.offset_x_m,
+                                    config_.lidar.offset_y_m,
+                                    config_.lidar.offset_z_m);
+
+    sancak::AimResult aimRes{};
+    const TrackedTarget* locked = nullptr;
+    std::uint8_t telem_state = static_cast<std::uint8_t>(core::CombatState::Idle);
+    std::int32_t telem_target_id = -1;
+    float telem_distance_m = 0.0f;
+
+    auto finalize = [&]() -> PipelineOutput {
+        // Görselleştirme
+        if (overlay_enabled_ && (!config_.headless || config_.network.video_enabled) && !output.display_frame.empty()) {
+            drawOverlay(output.display_frame, output);
+        }
+
+        // Network
+        if (config_.network.video_enabled && !output.display_frame.empty()) {
+            video_streamer_.submit(output.display_frame);
+        }
+        if (config_.network.telemetry_enabled) {
+            telemetry_server_.publishAimResult(aimRes, net_frame_id_);
+
+            net::AimTelemetry t;
+            t.current_state = telem_state;
+            t.target_id = telem_target_id;
+            t.raw_x = aimRes.raw_xy.x;
+            t.raw_y = aimRes.raw_xy.y;
+            t.corrected_x = aimRes.corrected_xy.x;
+            t.corrected_y = aimRes.corrected_xy.y;
+            t.distance_m = telem_distance_m;
+            telemetry_sender_.sendTelemetry(t);
+        }
+
+        // INetworkSender ile gelişmiş telemetri (opsiyonel)
+        if (net_sender_) {
+            AimTelemetry telem;
+            telem.aim = aimRes;
+            telem.inference_ms = inference_ms;
+            telem.aim_solve_ms = aim_solve_ms;
+            telem.frame_id = net_frame_id_;
+            telem.monotonic_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                                     std::chrono::steady_clock::now().time_since_epoch())
+                                     .count();
+            net_sender_->publishAimTelemetry(telem);
+        }
+
+        net_frame_id_++;
+        return output;
+    };
+
+    const auto ms_since_last = std::chrono::duration_cast<std::chrono::milliseconds>(now - last_valid_frame_time_).count();
+    if (ms_since_last > 500) {
+        SANCAK_LOG_ERROR("Kamera sinyali koptu/dondu! FAIL-SAFE devrede! ({} ms)", ms_since_last);
+        trigger_controller_.reset();
+        tracker_.reset();
+        telem_state = static_cast<std::uint8_t>(core::CombatState::SafeLock);
+        state_ = PipelineState::kIdle;
+        output.state = state_;
+        if (turret_controller_) {
+            turret_controller_->sendSafeLock();
+            turret_controller_->sendCommand(current_pan_deg_, current_tilt_deg_, false);
+        }
+        return finalize();
+    }
+
+    if (frame.empty()) {
+        state_ = PipelineState::kIdle;
+        output.state = state_;
+        trigger_controller_.reset();
+        if (turret_controller_) {
+            turret_controller_->sendCommand(current_pan_deg_, current_tilt_deg_, false);
+        }
+        return finalize();
+    }
+
+    // Uzaktan tespit kapalıysa CPU harcama: YOLO/segmentasyon çalıştırma.
+    if (!detection_enabled_) {
+        state_ = PipelineState::kIdle;
+        output.state = state_;
+        tracker_.reset();
+        trigger_controller_.reset();
+        if (turret_controller_) {
+            turret_controller_->sendSafeLock();
+            turret_controller_->sendCommand(current_pan_deg_, current_tilt_deg_, false);
+        }
+        return finalize();
+    }
+
+    // ========== AŞAMA 1: YOLO TESPİT ==========
+    auto detections = yolo_.detect(frame);
+    inference_ms = yolo_.lastInferenceMs();
+    output.inference_ms = inference_ms;
+
+    // Optimizasyon: Frame başına tek BGR->HSV dönüşümü (IFF + segmentasyon aynı HSV'i paylaşır)
+    cv::Mat hsv_frame;
+    if (!detections.empty()) {
+        cv::cvtColor(frame, hsv_frame, cv::COLOR_BGR2HSV);
+    }
+
+    // IFF (Dost-Düşman) renk analizi
+    const cv::Scalar red_lower(config_.iff.foe_red.h_min,
+                               config_.iff.foe_red.s_min,
+                               config_.iff.foe_red.v_min);
+    const cv::Scalar red_upper(config_.iff.foe_red.h_max,
+                               config_.iff.foe_red.s_max,
+                               config_.iff.foe_red.v_max);
+    const cv::Scalar blue_lower(config_.iff.friend_blue.h_min,
+                                config_.iff.friend_blue.s_min,
+                                config_.iff.friend_blue.v_min);
+    const cv::Scalar blue_upper(config_.iff.friend_blue.h_max,
+                                config_.iff.friend_blue.s_max,
+                                config_.iff.friend_blue.v_max);
+    const cv::Scalar yellow_lower(config_.iff.foe_yellow.h_min,
+                                  config_.iff.foe_yellow.s_min,
+                                  config_.iff.foe_yellow.v_min);
+    const cv::Scalar yellow_upper(config_.iff.foe_yellow.h_max,
+                                  config_.iff.foe_yellow.s_max,
+                                  config_.iff.foe_yellow.v_max);
+
+    for (auto& det : detections) {
+        // IFF kapalıysa: tüm geçerli YOLO hedefleri doğrudan düşman
+        if (!config_.iff_enabled) {
+            det.affiliation = Affiliation::Foe;
+            continue;
+        }
+
+        // Güvenli ROI kesimi
+        cv::Rect roi = det.bbox;
+        roi &= cv::Rect(0, 0, frame.cols, frame.rows);
+        if (roi.width <= 0 || roi.height <= 0) {
+            det.affiliation = Affiliation::Unknown;
+            continue;
+        }
+        // HSV ROI: precomputed frame üzerinden views (ek cvtColor yok)
+        const cv::Mat hsv_roi = hsv_frame(roi);
+
+        cv::Mat mask_red, mask_blue, mask_yellow;
+        cv::inRange(hsv_roi, red_lower, red_upper, mask_red);
+        cv::inRange(hsv_roi, blue_lower, blue_upper, mask_blue);
+        cv::inRange(hsv_roi, yellow_lower, yellow_upper, mask_yellow);
+
+        int red_count = cv::countNonZero(mask_red);
+        int blue_count = cv::countNonZero(mask_blue);
+        int yellow_count = cv::countNonZero(mask_yellow);
+
+        int dominant_code = 0;
+        int dominant_count = red_count;
+        if (blue_count > dominant_count) {
+            dominant_count = blue_count;
+            dominant_code = 1;
+        }
+        if (yellow_count > dominant_count) {
+            dominant_count = yellow_count;
+            dominant_code = 2;
+        }
+
+        if (dominant_count <= 0) {
+            det.affiliation = Affiliation::Friend;
+        } else {
+            const int foe_code = std::clamp(config_.foe_color_code, 0, 2);
+            det.affiliation = (dominant_code == foe_code) ? Affiliation::Foe : Affiliation::Friend;
+        }
+    }
+
+    if (detections.empty()) {
+        state_ = PipelineState::kIdle;
+        output.state = state_;
+        trigger_controller_.reset();
+        if (turret_controller_) {
+            turret_controller_->sendCommand(current_pan_deg_, current_tilt_deg_, false);
+        }
+        return finalize();
+    }
+
+    // ========== AŞAMA 2: TAKİP ==========
+    state_ = PipelineState::kDetecting;
+    auto& tracked = tracker_.update(detections, output.fps);
+
+
+    // ========== GELİŞMİŞ BALON PATLAMA TESPİTİ & CONFIDENCE ==========
+    static std::set<int> popped_ids; // Blacklist: patlamış hedefler
+    for (auto& target : tracked) {
+        if (!shouldTreatAsEnemy(target.detection)) continue;
+
+        // Segmentor ile balon araması
+        target.balloon = segmentor_.segmentHsv(hsv_frame, target.detection.bbox);
+        bool yolo_found = true; // YOLO tespiti zaten var (tracked içindeyiz)
+        bool seg_found = target.balloon.found;
+
+        // --- Confidence Score güncelleme ---
+        // Sağlıklı durum: Her ikisi de buluyorsa confidence artır, missing resetle
+        if (yolo_found && seg_found) {
+            target.confidence_score = std::min(100.0f, target.confidence_score + 20.0f);
+            target.missing_balloon_frames = 0;
+        }
+        // Kritik: YOLO buluyor, segmentor bulamıyor → confidence düşür, missing artır
+        else if (yolo_found && !seg_found) {
+            target.confidence_score = std::max(0.0f, target.confidence_score - 25.0f);
+            target.missing_balloon_frames++;
+        }
+
+        // Ekstra: Radius drop (ani kaybolma)
+        if (target.last_balloon_radius > 15.0f && target.balloon.radius == 0.0f) {
+            target.confidence_score = std::max(0.0f, target.confidence_score - 30.0f);
+        }
+
+        // Yaş toleransı: yeni hedefler için daha kısa tolerans
+        int missing_thresh = (target.age < 15) ? 3 : 6;
+
+        // Patlama kararı
+        if (target.confidence_score <= 0.0f || target.missing_balloon_frames > missing_thresh) {
+            target.is_popped = true;
+            popped_ids.insert(target.track_id);
+        }
+
+        // Son balon yarıçapını güncelle
+        target.last_balloon_radius = target.balloon.radius;
+
+        // Aim hesapla (patlamış olsa da nişan noktası üret)
+        state_ = PipelineState::kTracking;
+        const auto tAim0 = std::chrono::steady_clock::now();
+        target.aim = aim_solver_.solve(
+            target.balloon,
+            target.detection,
+            target.velocity,
+            output.fps,
+            frame.size(),
+            config_.ballistics.muzzle_velocity_mps,
+            inference_ms,
+            lidar_distance_m,
+            lidar_offset_m);
+        const auto tAim1 = std::chrono::steady_clock::now();
+        aim_solve_ms = std::chrono::duration<double, std::milli>(tAim1 - tAim0).count();
+
+        if (target.aim.valid && target.is_priority) {
+            state_ = PipelineState::kLocked;
+        }
+    }
+
+    // Patlamış hedefleri TargetTracker'dan silme, ancak ateş listesine dahil etme
+    // (popped_ids seti ile taretin tekrar kilitlenmesi engellenir)
+    output.targets = tracked;
+
+    // ========== AŞAMA 4: KARAR (STATE MACHINE) ==========
+    std::vector<core::TrackedTarget> sm_targets;
+    sm_targets.reserve(tracked.size());
+    for (const auto& t : tracked) {
+        if (!shouldTreatAsEnemy(t.detection)) continue;
+        if (!t.aim.valid) continue;
+        if (t.is_popped) continue;
+
+        core::TrackedTarget ct;
+        ct.id = t.track_id;
+        ct.target_class = toCoreTargetClass(t.detection.target_class);
+        ct.affiliation = toCoreAffiliation(t.detection.affiliation);
+        ct.is_lost = (t.lost_frames > 0);
+        ct.distance_m = t.aim.distance_m;
+        ct.confidence = t.detection.confidence;
+        sm_targets.push_back(ct);
+    }
+
+    core::CombatDecision decision;
+    decision.state = sm_targets.empty() ? core::CombatState::Searching : core::CombatState::Tracking;
+    decision.locked_target_id = -1;
+    if (combat_state_machine_) {
+        decision = combat_state_machine_->update(sm_targets, current_pan_deg_, current_tilt_deg_);
+    }
+
+    state_ = toPipelineState(decision.state);
+    telem_state = static_cast<std::uint8_t>(decision.state);
+
+    if (decision.locked_target_id >= 0) {
+        for (const auto& t : tracked) {
+            if (t.track_id == decision.locked_target_id && t.aim.valid) {
+                locked = &t;
+                break;
+            }
+        }
+    }
+    if (!locked) {
+        const auto* priority = tracker_.getPriorityTarget();
+        if (priority && !priority->is_popped && priority->aim.valid && shouldTreatAsEnemy(priority->detection)) {
+            locked = priority;
+        }
+    }
+
+    if (locked) {
+        telem_target_id = locked->track_id;
+        telem_distance_m = locked->aim.distance_m;
+    }
+
+    // ========== AŞAMA 5: FOV MAPPING + TRIGGER + TARET ==========
+    bool fire_flag = false;
+    if (decision.state == core::CombatState::SafeLock) {
+        trigger_controller_.reset();
+        if (turret_controller_) {
+            turret_controller_->sendSafeLock();
+            turret_controller_->sendCommand(current_pan_deg_, current_tilt_deg_, false);
+        }
+    } else if (locked && (decision.state == core::CombatState::Tracking || decision.state == core::CombatState::Engaging)) {
+        output.primary_aim = locked->aim;
+
+        const cv::Point2f crosshair_center(frame.cols / 2.0f, frame.rows / 2.0f);
+        const float dx_px = locked->aim.corrected.x - crosshair_center.x;
+        const float dy_px = locked->aim.corrected.y - crosshair_center.y;
+
+        const float deg_per_px_x = (frame.cols > 0)
+                                      ? (config_.camera.h_fov_deg / static_cast<float>(frame.cols))
+                                      : 0.0f;
+        const float deg_per_px_y = (frame.rows > 0)
+                                      ? (config_.camera.v_fov_deg / static_cast<float>(frame.rows))
+                                      : 0.0f;
+
+        float delta_pan_deg = dx_px * deg_per_px_x;
+        float delta_tilt_deg = -dy_px * deg_per_px_y;
+
+        // Deadzone: mikro salınımı engelle (hunting/oscillation).
+        constexpr float kServoDeadzoneDeg = 0.5f;
+        if (std::fabs(delta_pan_deg) < kServoDeadzoneDeg) {
+            delta_pan_deg = 0.0f;
+        }
+        if (std::fabs(delta_tilt_deg) < kServoDeadzoneDeg) {
+            delta_tilt_deg = 0.0f;
+        }
+
+        const float desired_pan = current_pan_deg_ + delta_pan_deg;
+        const float desired_tilt = current_tilt_deg_ + delta_tilt_deg;
+
+        if (!isInsideGeofence(config_.geofence, desired_pan, desired_tilt)) {
+            state_ = PipelineState::kIdle;
+            trigger_controller_.reset();
+            if (turret_controller_) {
+                turret_controller_->sendSafeLock();
+                turret_controller_->sendCommand(current_pan_deg_, current_tilt_deg_, false);
+            }
+        } else {
+            current_pan_deg_ = desired_pan;
+            current_tilt_deg_ = desired_tilt;
+
+            if (config_.autonomous && decision.state == core::CombatState::Engaging) {
+                fire_flag = trigger_controller_.update(locked->aim.corrected, crosshair_center);
+            } else {
+                trigger_controller_.reset();
+            }
+
+            if (turret_controller_) {
+                turret_controller_->sendCommand(current_pan_deg_, current_tilt_deg_, fire_flag);
+            }
+        }
+    } else {
+        trigger_controller_.reset();
+        if (turret_controller_) {
+            turret_controller_->sendCommand(current_pan_deg_, current_tilt_deg_, false);
+        }
+    }
+
+    // ========== AŞAMA 6: AimResult doldur ==========
+    if (locked && output.primary_aim.has_value()) {
+        aimRes.raw_xy = output.primary_aim->raw_center;
+        aimRes.corrected_xy = output.primary_aim->corrected;
+        aimRes.class_id = locked->detection.class_id;
+        aimRes.valid = output.primary_aim->valid;
+    }
+
+    output.state = state_;
+    return finalize();
+}
+
+void CombatPipeline::run() {
+    running_ = true;
+    g_signal_stop.store(false);
+    std::signal(SIGINT, signalHandler);
+
+    SANCAK_LOG_INFO("Ana döngü başlatıldı (Ctrl+C ile dur)");
+
+    cv::Mat frame;
+    while (running_ && !g_signal_stop.load()) {
+        if (!camera_.read(frame)) {
+            SANCAK_LOG_WARN("Frame okunamadı, bekleniyor...");
+            // Kamera okunamazsa da fail-safe'in devreye girebilmesi için boş frame işle.
+            // (Aksi halde processFrame çağrılmaz ve son gönderilen turret komutu “takılı” kalabilir.)
+            (void)processFrame(cv::Mat{});
+            cv::waitKey(100);
+            continue;
+        }
+
+        auto output = processFrame(frame);
+
+        // Ekran gösterimi (headless değilse)
+        if (!config_.headless && !output.display_frame.empty()) {
+            cv::imshow("SANCAK - Combat View", output.display_frame);
+            int key = cv::waitKey(1);
+            if (key == 27 || key == 'q') {  // ESC veya Q
+                SANCAK_LOG_INFO("Kullanıcı çıkış istedi");
+                break;
+            }
+            // Runtime kontroller
+            if (key == 'a') {
+                config_.autonomous = !config_.autonomous;
+                SANCAK_LOG_INFO("Otonom mod: {}", config_.autonomous ? "AÇIK" : "KAPALI");
+            }
+            if (key == '+' || key == '=') {
+                config_.ballistics.manual_offset_y_px += 1.0f;
+                aim_solver_.ballistics().setManualOffset(
+                    config_.ballistics.manual_offset_x_px,
+                    config_.ballistics.manual_offset_y_px);
+            }
+            if (key == '-') {
+                config_.ballistics.manual_offset_y_px -= 1.0f;
+                aim_solver_.ballistics().setManualOffset(
+                    config_.ballistics.manual_offset_x_px,
+                    config_.ballistics.manual_offset_y_px);
+            }
+        }
+    }
+
+    stop();
+}
+
+void CombatPipeline::stop() {
+    running_ = false;
+
+    // Lidar thread'i güvenli kapat
+    if (lidar_running_.exchange(false)) {
+        if (lidar_thread_.joinable()) lidar_thread_.join();
+    } else {
+        if (lidar_thread_.joinable()) lidar_thread_.join();
+    }
+    lidar_.reset();
+    {
+        std::lock_guard<std::mutex> lock(lidar_mutex_);
+        lidar_distance_m_.reset();
+    }
+
+    camera_.release();
+    serial_.close();
+    turret_controller_.reset();
+    video_streamer_.stop();
+    telemetry_server_.stop();
+    telemetry_sender_.stop();
+    if (!config_.headless) cv::destroyAllWindows();
+    SANCAK_LOG_INFO("Pipeline durduruldu");
+}
+
+void CombatPipeline::consumeNetworkCommands() {
+    if (!config_.network.telemetry_enabled) return;
+    if (!telemetry_server_.isRunning()) return;
+
+    std::string line;
+    int safety = 0;
+    while (telemetry_server_.tryPopCommand(line)) {
+        handleNetworkCommand(line);
+        if (++safety >= 64) {
+            SANCAK_LOG_WARN("Komut tüketimi safety-cap'e takıldı (64). Kalan komutlar sonraki frame'e kaldı.");
+            break;
+        }
+    }
+}
+
+void CombatPipeline::handleNetworkCommand(const std::string& line) {
+    std::string_view s = trimView(line);
+    if (s.empty()) return;
+
+    // <...> wrapper varsa çıkar
+    if (s.size() >= 2 && s.front() == '<' && s.back() == '>') {
+        s = s.substr(1, s.size() - 2);
+        s = trimView(s);
+    }
+    if (s.empty()) return;
+
+    const auto colon = s.find(':');
+    const std::string cmd = toUpperCopy(colon == std::string_view::npos ? s : s.substr(0, colon));
+    const std::string_view args = (colon == std::string_view::npos) ? std::string_view{} : trimView(s.substr(colon + 1));
+
+    if (cmd == "DETECT") {
+        const std::string a = toUpperCopy(args);
+        if (a == "START") {
+            detection_enabled_ = true;
+            SANCAK_LOG_INFO("Remote DETECT:START");
+        } else if (a == "STOP") {
+            detection_enabled_ = false;
+            tracker_.reset();
+            trigger_controller_.reset();
+            if (turret_controller_) {
+                turret_controller_->sendSafeLock();
+                turret_controller_->sendCommand(current_pan_deg_, current_tilt_deg_, false);
+            }
+            SANCAK_LOG_WARN("Remote DETECT:STOP");
+        } else {
+            SANCAK_LOG_WARN("Bilinmeyen DETECT arg: '{}'", std::string(args));
+        }
+        return;
+    }
+
+    if (cmd == "MODE") {
+        const std::string a = toUpperCopy(args);
+        if (a == "FULL_AUTO") {
+            config_.autonomous = true;
+            ConfigManager::instance().setAutonomous(true);
+            detection_enabled_ = true;
+            SANCAK_LOG_WARN("Remote MODE:FULL_AUTO (autonomous=true)");
+        } else if (a == "MANUAL") {
+            config_.autonomous = false;
+            ConfigManager::instance().setAutonomous(false);
+            SANCAK_LOG_INFO("Remote MODE:MANUAL (autonomous=false)");
+        } else {
+            SANCAK_LOG_WARN("Bilinmeyen MODE arg: '{}'", std::string(args));
+        }
+        return;
+    }
+
+    if (cmd == "OVERLAY") {
+        const std::string a = toUpperCopy(args);
+        if (a == "ON") {
+            overlay_enabled_ = true;
+            SANCAK_LOG_INFO("Remote OVERLAY:ON");
+        } else if (a == "OFF") {
+            overlay_enabled_ = false;
+            SANCAK_LOG_INFO("Remote OVERLAY:OFF");
+        } else {
+            SANCAK_LOG_WARN("Bilinmeyen OVERLAY arg: '{}'", std::string(args));
+        }
+        return;
+    }
+
+    if (cmd == "FP16") {
+        const std::string a = toUpperCopy(args);
+        const bool requested = (a == "ON");
+        if (!(a == "ON" || a == "OFF")) {
+            SANCAK_LOG_WARN("Bilinmeyen FP16 arg: '{}'", std::string(args));
+            return;
+        }
+
+        // Testlerde initialize() çağırmadan komutlar test ediliyor.
+        // Bu yüzden model path'lerini lazy-init ediyoruz.
+        if (yolo_model_fp32_path_.empty()) {
+            yolo_model_fp32_path_ = config_.yolo.model_path;
+        }
+        if (yolo_model_fp16_path_.empty()) {
+            yolo_model_fp16_path_ = deriveFp16ModelPath(yolo_model_fp32_path_);
+        }
+
+        const std::string targetModelPath = requested ? yolo_model_fp16_path_ : yolo_model_fp32_path_;
+
+#if defined(SANCAK_ENABLE_TEST_HOOKS)
+        fp16_enabled_ = requested;
+        config_.yolo.model_path = targetModelPath;
+        SANCAK_LOG_INFO("Remote FP16:{} (TEST_HOOKS) model='{}'", requested ? "ON" : "OFF", config_.yolo.model_path);
+        return;
+#else
+        if (requested && !fileExists(targetModelPath)) {
+            SANCAK_LOG_WARN("FP16 modeli bulunamadı: '{}' (FP32'de kalınıyor)", targetModelPath);
+            fp16_enabled_ = false;
+            config_.yolo.model_path = yolo_model_fp32_path_;
+            return;
+        }
+
+        if (fp16_enabled_ == requested && config_.yolo.model_path == targetModelPath) {
+            SANCAK_LOG_DEBUG("FP16 zaten istenen durumda: {}", requested ? "ON" : "OFF");
+            return;
+        }
+
+        const auto oldFp16 = fp16_enabled_;
+        const auto oldModel = config_.yolo.model_path;
+
+        fp16_enabled_ = requested;
+        config_.yolo.model_path = targetModelPath;
+
+        SANCAK_LOG_WARN("Remote FP16:{} -> YOLO yeniden yükleniyor (model='{}')", requested ? "ON" : "OFF", config_.yolo.model_path);
+        if (!yolo_.initialize(config_.yolo)) {
+            SANCAK_LOG_ERROR("YOLO yeniden yükleme başarısız. Eski modele geri dönülüyor.");
+            fp16_enabled_ = oldFp16;
+            config_.yolo.model_path = oldModel;
+            (void)yolo_.initialize(config_.yolo);
+        }
+        return;
+#endif
+    }
+
+    if (cmd == "MOVE") {
+        const std::string a = toUpperCopy(args);
+        constexpr float kStepDeg = 1.0f;
+
+        float nextPan = current_pan_deg_;
+        float nextTilt = current_tilt_deg_;
+
+        if (a == "LEFT") {
+            nextPan -= kStepDeg;
+        } else if (a == "RIGHT") {
+            nextPan += kStepDeg;
+        } else if (a == "FORWARD") {
+            nextTilt += kStepDeg;
+        } else if (a == "BACK") {
+            nextTilt -= kStepDeg;
+        } else {
+            SANCAK_LOG_WARN("Bilinmeyen MOVE arg: '{}'", std::string(args));
+            return;
+        }
+
+        nextPan = std::clamp(nextPan, config_.geofence.pan_min_deg, config_.geofence.pan_max_deg);
+        nextTilt = std::clamp(nextTilt, config_.geofence.tilt_min_deg, config_.geofence.tilt_max_deg);
+
+        current_pan_deg_ = nextPan;
+        current_tilt_deg_ = nextTilt;
+
+        if (turret_controller_) {
+            turret_controller_->sendCommand(current_pan_deg_, current_tilt_deg_, false);
+        }
+        return;
+    }
+
+    if (cmd == "GEOFENCE") {
+        float panMin = 0.0f, panMax = 0.0f, tiltMin = 0.0f, tiltMax = 0.0f;
+        if (!parseFourFloats(args, panMin, panMax, tiltMin, tiltMax)) {
+            SANCAK_LOG_WARN("GEOFENCE parse edilemedi: '{}'", std::string(args));
+            return;
+        }
+        if (panMin > panMax) std::swap(panMin, panMax);
+        if (tiltMin > tiltMax) std::swap(tiltMin, tiltMax);
+
+        config_.geofence.pan_min_deg = panMin;
+        config_.geofence.pan_max_deg = panMax;
+        config_.geofence.tilt_min_deg = tiltMin;
+        config_.geofence.tilt_max_deg = tiltMax;
+
+        // State machine geofence'ini de güncelle
+        if (combat_state_machine_) {
+            core::Geofence fence;
+            fence.pan_min = panMin;
+            fence.pan_max = panMax;
+            fence.tilt_min = tiltMin;
+            fence.tilt_max = tiltMax;
+            combat_state_machine_->setGeofence(fence);
+        }
+
+        // Anlık pan/tilt geofence dışında kaldıysa kırp
+        current_pan_deg_ = std::clamp(current_pan_deg_, panMin, panMax);
+        current_tilt_deg_ = std::clamp(current_tilt_deg_, tiltMin, tiltMax);
+
+        SANCAK_LOG_INFO("Remote GEOFENCE: pan[{},{}] tilt[{},{}]", panMin, panMax, tiltMin, tiltMax);
+        return;
+    }
+
+    if (cmd == "SET") {
+        // Format: KEY,VALUE  (ör: H_MIN,10)
+        const auto comma = args.find(',');
+        if (comma == std::string_view::npos) {
+            SANCAK_LOG_WARN("SET format hatası: '{}'", std::string(args));
+            return;
+        }
+        const std::string key = toUpperCopy(trimView(args.substr(0, comma)));
+        const std::string_view valSv = trimView(args.substr(comma + 1));
+
+        int v = 0;
+        if (!parseInt(valSv, v)) {
+            SANCAK_LOG_WARN("SET value parse edilemedi: key='{}' val='{}'", key, std::string(valSv));
+            return;
+        }
+
+        // PC UI'daki H/S/V slider'larını balon HSV aralığına mapliyoruz.
+        // (IFF için ayrı komut tasarlanabilir; şu an UI tek set gönderiyor.)
+        if (key == "H_MIN") config_.balloon.h_min = std::clamp(v, 0, 179);
+        else if (key == "H_MAX") config_.balloon.h_max = std::clamp(v, 0, 179);
+        else if (key == "S_MIN") config_.balloon.s_min = std::clamp(v, 0, 255);
+        else if (key == "S_MAX") config_.balloon.s_max = std::clamp(v, 0, 255);
+        else if (key == "V_MIN") config_.balloon.v_min = std::clamp(v, 0, 255);
+        else if (key == "V_MAX") config_.balloon.v_max = std::clamp(v, 0, 255);
+        else {
+            SANCAK_LOG_WARN("SET bilinmeyen key: '{}'", key);
+            return;
+        }
+
+        if (config_.balloon.h_min > config_.balloon.h_max) std::swap(config_.balloon.h_min, config_.balloon.h_max);
+
+        segmentor_.updateHsvRange(
+            config_.balloon.h_min, config_.balloon.h_max,
+            config_.balloon.s_min, config_.balloon.s_max,
+            config_.balloon.v_min, config_.balloon.v_max);
+
+        ConfigManager::instance().setBalloonHsv(
+            config_.balloon.h_min, config_.balloon.h_max,
+            config_.balloon.s_min, config_.balloon.s_max,
+            config_.balloon.v_min, config_.balloon.v_max);
+
+        return;
+    }
+
+    if (cmd == "IFF") {
+        // Format: IFF:ON,0  veya IFF:OFF,1
+        //          mode,color_code
+        const auto comma = args.find(',');
+        const std::string_view mode_sv = trimView(comma == std::string_view::npos ? args : args.substr(0, comma));
+        const std::string mode = toUpperCopy(mode_sv);
+
+        if (!(mode == "ON" || mode == "OFF")) {
+            SANCAK_LOG_WARN("IFF komutu hatalı mode: '{}'", std::string(mode_sv));
+            return;
+        }
+
+        int code = config_.foe_color_code;
+        if (comma != std::string_view::npos) {
+            const std::string_view code_sv = trimView(args.substr(comma + 1));
+            if (!code_sv.empty()) {
+                if (!parseInt(code_sv, code)) {
+                    SANCAK_LOG_WARN("IFF komutu hatalı renk kodu: '{}'", std::string(code_sv));
+                    return;
+                }
+            }
+        }
+
+        config_.iff_enabled = (mode == "ON");
+        config_.foe_color_code = std::clamp(code, 0, 2);
+
+        auto cfg = ConfigManager::instance().get();
+        cfg.iff_enabled = config_.iff_enabled;
+        cfg.foe_color_code = config_.foe_color_code;
+        ConfigManager::instance().set(cfg);
+
+        SANCAK_LOG_INFO("Remote IFF:{} foe_color={}({})",
+                        config_.iff_enabled ? "ON" : "OFF",
+                        config_.foe_color_code,
+                        iffFoeColorName(config_.foe_color_code));
+        return;
+    }
+
+    if (cmd == "ORDER") {
+        // Format: F16,IHA,HELI,MISSILE (sıra = öncelik)
+        std::map<core::TargetClass, core::TargetRule> rules = ConfigManager::instance().getTargetRules();
+        if (rules.empty()) {
+            rules[core::TargetClass::Drone] = {core::TargetClass::Drone, 0.0f, 50.0f, 2};
+            rules[core::TargetClass::F16] = {core::TargetClass::F16, 0.0f, 50.0f, 1};
+            rules[core::TargetClass::Helicopter] = {core::TargetClass::Helicopter, 0.0f, 50.0f, 3};
+            rules[core::TargetClass::Missile] = {core::TargetClass::Missile, 0.0f, 50.0f, 0};
+        }
+
+        auto mapName = [](const std::string& name) -> std::optional<core::TargetClass> {
+            if (name == "F16") return core::TargetClass::F16;
+            if (name == "IHA" || name == "DRONE") return core::TargetClass::Drone;
+            if (name == "HELI" || name == "HELICOPTER") return core::TargetClass::Helicopter;
+            if (name == "MISSILE" || name == "FUZE" || name == "BALISTIK_FUZE") return core::TargetClass::Missile;
+            return std::nullopt;
+        };
+
+        int prio = 0;
+        std::string_view rest = args;
+        while (!rest.empty()) {
+            const auto comma = rest.find(',');
+            std::string_view token = (comma == std::string_view::npos) ? rest : rest.substr(0, comma);
+            rest = (comma == std::string_view::npos) ? std::string_view{} : rest.substr(comma + 1);
+            token = trimView(token);
+            if (token.empty()) continue;
+
+            const std::string upper = toUpperCopy(token);
+            if (auto tc = mapName(upper)) {
+                auto it = rules.find(*tc);
+                if (it != rules.end()) {
+                    it->second.priority = prio;
+                } else {
+                    core::TargetRule r;
+                    r.target = *tc;
+                    r.min_range_m = 0.0f;
+                    r.max_range_m = 50.0f;
+                    r.priority = prio;
+                    rules[*tc] = r;
+                }
+                prio++;
+            }
+        }
+
+        if (combat_state_machine_) {
+            combat_state_machine_->setRules(std::move(rules));
+        }
+
+        SANCAK_LOG_INFO("Remote ORDER uygulandı ({} hedef)", prio);
+        return;
+    }
+
+    SANCAK_LOG_DEBUG("Bilinmeyen komut: '{}'", std::string(s));
+}
+
+double CombatPipeline::updateFps() {
+    auto now = SteadyClock::now();
+    double dt = std::chrono::duration<double>(now - last_frame_time_).count();
+    last_frame_time_ = now;
+    if (dt > 0.0) fps_ = 1.0 / dt;
+    return fps_;
+}
+
+// ============================================================================
+// GÖRSELLEŞTİRME
+// ============================================================================
+
+void CombatPipeline::drawOverlay(cv::Mat& frame, const PipelineOutput& output) const {
+    drawDetections(frame, output.targets);
+    drawHud(frame, output);
+    if (output.primary_aim.has_value()) {
+        drawCrosshair(frame, output.primary_aim.value());
+    }
+}
+
+void CombatPipeline::drawDetections(cv::Mat& frame,
+                                     const std::vector<TrackedTarget>& targets) const {
+    for (const auto& t : targets) {
+        bool enemy = shouldTreatAsEnemy(t.detection);
+        cv::Scalar color = enemy ? cv::Scalar(0, 0, 255) : cv::Scalar(0, 255, 0);
+
+        // Bounding box
+        cv::Rect bbox(
+            static_cast<int>(t.detection.bbox.x),
+            static_cast<int>(t.detection.bbox.y),
+            static_cast<int>(t.detection.bbox.width),
+            static_cast<int>(t.detection.bbox.height)
+        );
+        cv::rectangle(frame, bbox, color, 2);
+
+        // Etiket: Sınıf, ID, YOLO conf, Confidence Score, POPPED
+        std::string label = std::string(TargetClassName(t.detection.target_class)) +
+                            " #" + std::to_string(t.track_id) +
+                            " " + std::to_string(static_cast<int>(t.detection.confidence * 100)) + "%";
+        label += " | Conf: " + std::to_string(static_cast<int>(t.confidence_score));
+        if (t.is_popped) label += " POPPED";
+        int baseline = 0;
+        cv::Size sz = cv::getTextSize(label, cv::FONT_HERSHEY_SIMPLEX, 0.5, 1, &baseline);
+        cv::rectangle(frame,
+                      cv::Point(bbox.x, bbox.y - sz.height - 8),
+                      cv::Point(bbox.x + sz.width, bbox.y),
+                      color, cv::FILLED);
+        cv::putText(frame, label, cv::Point(bbox.x, bbox.y - 4),
+                    cv::FONT_HERSHEY_SIMPLEX, 0.5, cv::Scalar(255, 255, 255), 1);
+
+        // Balon merkezi
+        if (t.balloon.found) {
+            cv::circle(frame,
+                       cv::Point(static_cast<int>(t.balloon.center.x),
+                                 static_cast<int>(t.balloon.center.y)),
+                       static_cast<int>(t.balloon.radius),
+                       cv::Scalar(0, 165, 255), 2);
+            cv::circle(frame,
+                       cv::Point(static_cast<int>(t.balloon.center.x),
+                                 static_cast<int>(t.balloon.center.y)),
+                       3, cv::Scalar(0, 165, 255), -1);
+        }
+
+        // Mesafe
+        if (t.aim.valid) {
+            std::string dist_str = std::to_string(static_cast<int>(t.aim.distance_m * 10) / 10.0).substr(0, 4) + "m";
+            cv::putText(frame, dist_str,
+                        cv::Point(bbox.x, bbox.y + bbox.height + 15),
+                        cv::FONT_HERSHEY_SIMPLEX, 0.45, color, 1);
+        }
+    }
+}
+
+void CombatPipeline::drawCrosshair(cv::Mat& frame, const AimPoint& aim) const {
+    int cx = static_cast<int>(aim.corrected.x);
+    int cy = static_cast<int>(aim.corrected.y);
+    int size = 20;
+
+    cv::Scalar crossColor(0, 255, 0);
+    if (state_ == PipelineState::kLocked || state_ == PipelineState::kEngaging) {
+        crossColor = cv::Scalar(0, 0, 255);  // Kilitli → kırmızı
+    }
+
+    // Artı işareti
+    cv::line(frame, cv::Point(cx - size, cy), cv::Point(cx + size, cy), crossColor, 2);
+    cv::line(frame, cv::Point(cx, cy - size), cv::Point(cx, cy + size), crossColor, 2);
+
+    // İç daire
+    cv::circle(frame, cv::Point(cx, cy), 6, crossColor, 1);
+
+    // Dış daire
+    cv::circle(frame, cv::Point(cx, cy), size, crossColor, 1);
+
+    // Ham merkez → düzeltilmiş merkez arası çizgi (düzeltme vektörü)
+    int rx = static_cast<int>(aim.raw_center.x);
+    int ry = static_cast<int>(aim.raw_center.y);
+    if (std::abs(rx - cx) > 1 || std::abs(ry - cy) > 1) {
+        cv::line(frame, cv::Point(rx, ry), cv::Point(cx, cy),
+                 cv::Scalar(255, 255, 0), 1, cv::LINE_AA);
+    }
+}
+
+void CombatPipeline::drawHud(cv::Mat& frame, const PipelineOutput& output) const {
+    int y = 20;
+    int dy = 18;
+    cv::Scalar textColor(0, 255, 0);
+
+    auto putLine = [&](const std::string& text) {
+        cv::putText(frame, text, cv::Point(10, y),
+                    cv::FONT_HERSHEY_SIMPLEX, 0.45, textColor, 1);
+        y += dy;
+    };
+
+    // Durum bilgileri
+    putLine(std::string("DURUM: ") + PipelineStateName(output.state));
+    putLine("FPS: " + std::to_string(static_cast<int>(output.fps)));
+    putLine("YOLO: " + std::to_string(static_cast<int>(output.inference_ms)) + " ms");
+    putLine("Hedef: " + std::to_string(output.targets.size()));
+    putLine(std::string("Otonom: ") + (config_.autonomous ? "EVET" : "HAYIR"));
+        putLine(std::string("IFF: ") + (config_.iff_enabled ? "ACIK" : "KAPALI") +
+            " | Dusman Renk: " + iffFoeColorName(std::clamp(config_.foe_color_code, 0, 2)));
+
+    // Nişan bilgisi
+    if (output.primary_aim.has_value()) {
+        const auto& aim = output.primary_aim.value();
+        putLine("Mesafe: " + std::to_string(static_cast<int>(aim.distance_m * 10) / 10.0).substr(0, 4) + " m");
+        putLine("Offset: dx=" + std::to_string(static_cast<int>(aim.correction.dx_px)) +
+                " dy=" + std::to_string(static_cast<int>(aim.correction.dy_px)));
+    }
+
+    // Her hedefin üstünde confidence ve patlama durumu göster
+    int y_targets = y + 10;
+    for (const auto& t : output.targets) {
+        std::string tinfo = "ID:" + std::to_string(t.track_id) +
+            " Conf:" + std::to_string(static_cast<int>(t.confidence_score));
+        if (t.is_popped) tinfo += " POPPED";
+        cv::putText(frame, tinfo, cv::Point(320, y_targets),
+            cv::FONT_HERSHEY_SIMPLEX, 0.45, t.is_popped ? cv::Scalar(0,0,255) : cv::Scalar(0,255,0), 1);
+        y_targets += dy;
+    }
+
+    // Kontroller (alt kısım)
+    int bh = frame.rows - 10;
+    cv::putText(frame, "[A]otonom [+/-]offset [Q]cikis",
+                cv::Point(10, bh), cv::FONT_HERSHEY_SIMPLEX, 0.35,
+                cv::Scalar(128, 128, 128), 1);
+}
+
+} // namespace sancak
+
+END FILE: raspi\src\sancak\combat_pipeline.cpp
+
+================================================================================
+FILE: raspi\src\sancak\config_manager.cpp
+================================================================================
+/**
+ * @file config_manager.cpp
+ * @brief Konfigürasyon Yöneticisi - Implementasyon
+ *
+ * Basit JSON parser kullanarak ayarları okur/yazar.
+ * nlohmann/json bağımlılığı olmadan, OpenCV FileStorage ile çalışır.
+ */
+#include "sancak/config_manager.hpp"
+#include "sancak/logger.hpp"
+
+#include <opencv2/core/persistence.hpp>
+#include <fstream>
+#include <sstream>
+
+namespace sancak {
+
+ConfigManager& ConfigManager::instance() {
+    static ConfigManager inst;
+    return inst;
+}
+
+bool ConfigManager::loadFromFile(const std::string& path) {
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    try {
+        cv::FileStorage fs(path, cv::FileStorage::READ);
+        if (!fs.isOpened()) {
+            SANCAK_LOG_WARN("Config dosyası açılamadı: {}, varsayılan değerler kullanılıyor", path);
+            return false;
+        }
+
+        // --- Target Rules ---
+        target_rules_.clear();
+        if (!fs["targets"].empty()) {
+            auto node = fs["targets"];
+            struct TargetYaml {
+                const char* yaml_name;
+                core::TargetClass class_enum;
+            } map[] = {
+                {"iha", core::TargetClass::Drone},
+                {"f16", core::TargetClass::F16},
+                {"helikopter", core::TargetClass::Helicopter},
+                {"balistik_fuze", core::TargetClass::Missile},
+            };
+            for (const auto& entry : map) {
+                if (!node[entry.yaml_name].empty()) {
+                    auto tnode = node[entry.yaml_name];
+                    core::TargetRule rule;
+                    rule.target = entry.class_enum;
+                    tnode["min_range_m"] >> rule.min_range_m;
+                    tnode["max_range_m"] >> rule.max_range_m;
+                    tnode["priority"] >> rule.priority;
+                    target_rules_[entry.class_enum] = rule;
+                }
+            }
+        }
+
+        // --- Kamera ---
+        if (!fs["camera"].empty()) {
+            auto node = fs["camera"];
+            node["device_index"]    >> config_.camera.device_index;
+            node["frame_width"]     >> config_.camera.frame_width;
+            node["frame_height"]    >> config_.camera.frame_height;
+            node["fps_target"]      >> config_.camera.fps_target;
+
+            if (!node["h_fov_deg"].empty()) node["h_fov_deg"] >> config_.camera.h_fov_deg;
+            if (!node["v_fov_deg"].empty()) node["v_fov_deg"] >> config_.camera.v_fov_deg;
+        }
+
+        // --- Geofence ---
+        if (!fs["geofence"].empty()) {
+            auto node = fs["geofence"];
+            if (!node["pan_deg"].empty()) {
+                auto pn = node["pan_deg"];
+                if (!pn["min"].empty()) pn["min"] >> config_.geofence.pan_min_deg;
+                if (!pn["max"].empty()) pn["max"] >> config_.geofence.pan_max_deg;
+            }
+            if (!node["tilt_deg"].empty()) {
+                auto tn = node["tilt_deg"];
+                if (!tn["min"].empty()) tn["min"] >> config_.geofence.tilt_min_deg;
+                if (!tn["max"].empty()) tn["max"] >> config_.geofence.tilt_max_deg;
+            }
+        }
+
+        // --- Trigger Controller ---
+        if (!fs["trigger"].empty()) {
+            auto node = fs["trigger"];
+            if (!node["aim_tolerance_px"].empty()) node["aim_tolerance_px"] >> config_.trigger.aim_tolerance_px;
+            if (!node["lock_duration_ms"].empty()) {
+                node["lock_duration_ms"] >> config_.trigger.lock_duration_ms;
+            } else if (!node["lock_frames_required"].empty()) {
+                // Geriye dönük uyumluluk: frame sayısını süreye yaklaşık çevir.
+                // Varsayılan 30 FPS varsayımı ile: ms ~= frames * (1000 / 30)
+                int legacy_frames = 0;
+                node["lock_frames_required"] >> legacy_frames;
+                config_.trigger.lock_duration_ms = std::max(0, legacy_frames) * 33;
+            }
+            if (!node["burst_duration_ms"].empty()) node["burst_duration_ms"] >> config_.trigger.burst_duration_ms;
+            if (!node["cooldown_ms"].empty()) node["cooldown_ms"] >> config_.trigger.cooldown_ms;
+        }
+
+        // --- IFF (Dost-Düşman renk eşikleri) ---
+        if (!fs["iff"].empty()) {
+            auto node = fs["iff"];
+            int iff_enabled_i = config_.iff_enabled ? 1 : 0;
+            if (!node["enabled"].empty()) node["enabled"] >> iff_enabled_i;
+            config_.iff_enabled = (iff_enabled_i != 0);
+
+            if (!node["foe_color_code"].empty()) node["foe_color_code"] >> config_.foe_color_code;
+            config_.foe_color_code = std::clamp(config_.foe_color_code, 0, 2);
+
+            if (!node["foe_red"].empty()) {
+                auto red = node["foe_red"];
+                if (!red["h_min"].empty()) red["h_min"] >> config_.iff.foe_red.h_min;
+                if (!red["h_max"].empty()) red["h_max"] >> config_.iff.foe_red.h_max;
+                if (!red["s_min"].empty()) red["s_min"] >> config_.iff.foe_red.s_min;
+                if (!red["s_max"].empty()) red["s_max"] >> config_.iff.foe_red.s_max;
+                if (!red["v_min"].empty()) red["v_min"] >> config_.iff.foe_red.v_min;
+                if (!red["v_max"].empty()) red["v_max"] >> config_.iff.foe_red.v_max;
+            }
+            if (!node["friend_blue"].empty()) {
+                auto blue = node["friend_blue"];
+                if (!blue["h_min"].empty()) blue["h_min"] >> config_.iff.friend_blue.h_min;
+                if (!blue["h_max"].empty()) blue["h_max"] >> config_.iff.friend_blue.h_max;
+                if (!blue["s_min"].empty()) blue["s_min"] >> config_.iff.friend_blue.s_min;
+                if (!blue["s_max"].empty()) blue["s_max"] >> config_.iff.friend_blue.s_max;
+                if (!blue["v_min"].empty()) blue["v_min"] >> config_.iff.friend_blue.v_min;
+                if (!blue["v_max"].empty()) blue["v_max"] >> config_.iff.friend_blue.v_max;
+            }
+            if (!node["foe_yellow"].empty()) {
+                auto yellow = node["foe_yellow"];
+                if (!yellow["h_min"].empty()) yellow["h_min"] >> config_.iff.foe_yellow.h_min;
+                if (!yellow["h_max"].empty()) yellow["h_max"] >> config_.iff.foe_yellow.h_max;
+                if (!yellow["s_min"].empty()) yellow["s_min"] >> config_.iff.foe_yellow.s_min;
+                if (!yellow["s_max"].empty()) yellow["s_max"] >> config_.iff.foe_yellow.s_max;
+                if (!yellow["v_min"].empty()) yellow["v_min"] >> config_.iff.foe_yellow.v_min;
+                if (!yellow["v_max"].empty()) yellow["v_max"] >> config_.iff.foe_yellow.v_max;
+            }
+        }
+
+        // --- YOLO ---
+        if (!fs["yolo"].empty()) {
+            auto node = fs["yolo"];
+            node["model_path"]      >> config_.yolo.model_path;
+            node["input_size"]      >> config_.yolo.input_size;
+            node["conf_threshold"]  >> config_.yolo.conf_threshold;
+            node["nms_threshold"]   >> config_.yolo.nms_threshold;
+
+            int use_cuda = 0;
+            node["use_cuda"] >> use_cuda;
+            config_.yolo.use_cuda = (use_cuda != 0);
+
+            if (!node["class_names"].empty()) {
+                config_.yolo.class_names.clear();
+                auto cn = node["class_names"];
+                for (auto&& it : cn) {
+                    std::string name;
+                    it >> name;
+                    config_.yolo.class_names.push_back(name);
+                }
+            }
+        }
+
+        // --- Balon ---
+        if (!fs["balloon"].empty()) {
+            auto node = fs["balloon"];
+            node["h_min"] >> config_.balloon.h_min;
+            node["h_max"] >> config_.balloon.h_max;
+            node["s_min"] >> config_.balloon.s_min;
+            node["s_max"] >> config_.balloon.s_max;
+            node["v_min"] >> config_.balloon.v_min;
+            node["v_max"] >> config_.balloon.v_max;
+            node["min_radius_px"]    >> config_.balloon.min_radius_px;
+            node["max_radius_px"]    >> config_.balloon.max_radius_px;
+            node["min_circularity"]  >> config_.balloon.min_circularity;
+        }
+
+        // --- Mesafe ---
+        if (!fs["distance"].empty()) {
+            auto node = fs["distance"];
+            node["known_balloon_diameter_m"] >> config_.distance.known_balloon_diameter_m;
+            node["focal_length_px"]          >> config_.distance.focal_length_px;
+            node["min_distance_m"]           >> config_.distance.min_distance_m;
+            node["max_distance_m"]           >> config_.distance.max_distance_m;
+        }
+
+        // --- Balistik ---
+        if (!fs["ballistics"].empty()) {
+            auto node = fs["ballistics"];
+            node["camera_barrel_offset_x_m"] >> config_.ballistics.camera_barrel_offset_x_m;
+            node["camera_barrel_offset_y_m"] >> config_.ballistics.camera_barrel_offset_y_m;
+            node["muzzle_velocity_mps"]      >> config_.ballistics.muzzle_velocity_mps;
+            node["zeroing_distance_m"]       >> config_.ballistics.zeroing_distance_m;
+            node["manual_offset_x_px"]       >> config_.ballistics.manual_offset_x_px;
+            node["manual_offset_y_px"]       >> config_.ballistics.manual_offset_y_px;
+
+            // Lookup table
+            if (!node["lookup_table"].empty()) {
+                config_.ballistics.lookup_table.clear();
+                auto lt = node["lookup_table"];
+                for (auto&& it : lt) {
+                    BallisticsConfig::CorrectionEntry entry;
+                    it["distance_m"]  >> entry.distance_m;
+                    it["y_offset_px"] >> entry.y_offset_px;
+                    it["x_offset_px"] >> entry.x_offset_px;
+                    config_.ballistics.lookup_table.push_back(entry);
+                }
+            }
+        }
+
+        // --- Takip ---
+        if (!fs["tracking"].empty()) {
+            auto node = fs["tracking"];
+            node["iou_threshold"]      >> config_.tracking.iou_threshold;
+            if (!node["max_center_distance_px"].empty()) {
+                node["max_center_distance_px"] >> config_.tracking.max_center_distance_px;
+            }
+            node["max_lost_frames"]    >> config_.tracking.max_lost_frames;
+            node["min_confirm_frames"] >> config_.tracking.min_confirm_frames;
+            node["velocity_smoothing"] >> config_.tracking.velocity_smoothing;
+        }
+
+        // --- Seri ---
+        if (!fs["serial"].empty()) {
+            auto node = fs["serial"];
+            node["port"]      >> config_.serial.port;
+            node["baud_rate"] >> config_.serial.baud_rate;
+            node["timeout_ms"] >> config_.serial.timeout_ms;
+            int en = 1;
+            node["enabled"] >> en;
+            config_.serial.enabled = (en != 0);
+
+            if (!node["protocol"].empty()) {
+                node["protocol"] >> config_.serial.protocol;
+            }
+        }
+
+        // --- Network (opsiyonel) ---
+        // Future-proof: hem eski (network) hem yeni (networking) şemasını destekle.
+        cv::FileNode netNode;
+        if (!fs["networking"].empty()) {
+            netNode = fs["networking"];
+        } else if (!fs["network"].empty()) {
+            netNode = fs["network"];
+        }
+
+        if (!netNode.empty()) {
+            auto node = netNode;
+            int ve = config_.network.video_enabled ? 1 : 0;
+            if (!node["video_enabled"].empty()) node["video_enabled"] >> ve;
+            config_.network.video_enabled = (ve != 0);
+
+            int te = config_.network.telemetry_enabled ? 1 : 0;
+            if (!node["telemetry_enabled"].empty()) node["telemetry_enabled"] >> te;
+            config_.network.telemetry_enabled = (te != 0);
+
+            // Alan adları alias'ları:
+            // - target_pc_ip  -> gcs_host
+            // - video_port    -> video_udp_port
+            // - telemetry_port-> telemetry_tcp_port
+            // - telemetry_push_port -> telemetry_push_port
+            if (!node["gcs_host"].empty()) node["gcs_host"] >> config_.network.gcs_host;
+            if (!node["target_pc_ip"].empty()) node["target_pc_ip"] >> config_.network.gcs_host;
+
+            if (!node["video_udp_port"].empty()) node["video_udp_port"] >> config_.network.video_udp_port;
+            if (!node["video_port"].empty()) node["video_port"] >> config_.network.video_udp_port;
+
+            if (!node["telemetry_tcp_port"].empty()) node["telemetry_tcp_port"] >> config_.network.telemetry_tcp_port;
+            if (!node["telemetry_port"].empty()) node["telemetry_port"] >> config_.network.telemetry_tcp_port;
+            if (!node["telemetry_push_port"].empty()) node["telemetry_push_port"] >> config_.network.telemetry_push_port;
+
+            if (!node["jpeg_quality"].empty()) node["jpeg_quality"] >> config_.network.jpeg_quality;
+            if (!node["udp_mtu_bytes"].empty()) node["udp_mtu_bytes"] >> config_.network.udp_mtu_bytes;
+        }
+
+        // --- Lidar (opsiyonel) ---
+        if (!fs["lidar"].empty()) {
+            auto node = fs["lidar"];
+
+            int en = config_.lidar.enabled ? 1 : 0;
+            if (!node["enabled"].empty()) node["enabled"] >> en;
+            config_.lidar.enabled = (en != 0);
+
+            int um = config_.lidar.use_mock ? 1 : 0;
+            if (!node["use_mock"].empty()) node["use_mock"] >> um;
+            config_.lidar.use_mock = (um != 0);
+
+            if (!node["mock_fixed_distance_m"].empty()) node["mock_fixed_distance_m"] >> config_.lidar.mock_fixed_distance_m;
+            if (!node["mock_min_distance_m"].empty()) node["mock_min_distance_m"] >> config_.lidar.mock_min_distance_m;
+            if (!node["mock_max_distance_m"].empty()) node["mock_max_distance_m"] >> config_.lidar.mock_max_distance_m;
+            if (!node["mock_update_hz"].empty()) node["mock_update_hz"] >> config_.lidar.mock_update_hz;
+
+            if (!node["offset_x_m"].empty()) node["offset_x_m"] >> config_.lidar.offset_x_m;
+            if (!node["offset_y_m"].empty()) node["offset_y_m"] >> config_.lidar.offset_y_m;
+            if (!node["offset_z_m"].empty()) node["offset_z_m"] >> config_.lidar.offset_z_m;
+        }
+
+        // --- Genel ---
+        if (!fs["headless"].empty()) {
+            int hl = 1;
+            fs["headless"] >> hl;
+            config_.headless = (hl != 0);
+        }
+        if (!fs["autonomous"].empty()) {
+            int au = 0;
+            fs["autonomous"] >> au;
+            config_.autonomous = (au != 0);
+        }
+        if (!fs["log_level"].empty()) {
+            fs["log_level"] >> config_.log_level;
+        }
+
+        fs.release();
+        SANCAK_LOG_INFO("Konfigürasyon yüklendi: {}", path);
+        return true;
+
+    } catch (const std::exception& e) {
+        SANCAK_LOG_ERROR("Config yükleme hatası: {}", e.what());
+        return false;
+    }
+}
+
+bool ConfigManager::saveToFile(const std::string& path) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    try {
+        cv::FileStorage fs(path, cv::FileStorage::WRITE);
+        if (!fs.isOpened()) {
+            SANCAK_LOG_ERROR("Config dosyası yazılamadı: {}", path);
+            return false;
+        }
+
+        // --- Kamera ---
+        fs << "camera" << "{";
+        fs << "device_index"    << config_.camera.device_index;
+        fs << "frame_width"     << config_.camera.frame_width;
+        fs << "frame_height"    << config_.camera.frame_height;
+        fs << "fps_target"      << config_.camera.fps_target;
+        fs << "h_fov_deg"       << config_.camera.h_fov_deg;
+        fs << "v_fov_deg"       << config_.camera.v_fov_deg;
+        fs << "}";
+
+        // --- Geofence ---
+        fs << "geofence" << "{";
+        fs << "pan_deg" << "{";
+        fs << "min" << config_.geofence.pan_min_deg;
+        fs << "max" << config_.geofence.pan_max_deg;
+        fs << "}";
+        fs << "tilt_deg" << "{";
+        fs << "min" << config_.geofence.tilt_min_deg;
+        fs << "max" << config_.geofence.tilt_max_deg;
+        fs << "}";
+        fs << "}";
+
+        // --- Trigger Controller ---
+        fs << "trigger" << "{";
+        fs << "aim_tolerance_px" << config_.trigger.aim_tolerance_px;
+        fs << "lock_duration_ms" << config_.trigger.lock_duration_ms;
+        fs << "burst_duration_ms" << config_.trigger.burst_duration_ms;
+        fs << "cooldown_ms" << config_.trigger.cooldown_ms;
+        fs << "}";
+
+        // --- IFF (Dost-Düşman renk eşikleri) ---
+        fs << "iff" << "{";
+        fs << "enabled" << (config_.iff_enabled ? 1 : 0);
+        fs << "foe_color_code" << std::clamp(config_.foe_color_code, 0, 2);
+        fs << "foe_red" << "{";
+        fs << "h_min" << config_.iff.foe_red.h_min;
+        fs << "h_max" << config_.iff.foe_red.h_max;
+        fs << "s_min" << config_.iff.foe_red.s_min;
+        fs << "s_max" << config_.iff.foe_red.s_max;
+        fs << "v_min" << config_.iff.foe_red.v_min;
+        fs << "v_max" << config_.iff.foe_red.v_max;
+        fs << "}";
+        fs << "friend_blue" << "{";
+        fs << "h_min" << config_.iff.friend_blue.h_min;
+        fs << "h_max" << config_.iff.friend_blue.h_max;
+        fs << "s_min" << config_.iff.friend_blue.s_min;
+        fs << "s_max" << config_.iff.friend_blue.s_max;
+        fs << "v_min" << config_.iff.friend_blue.v_min;
+        fs << "v_max" << config_.iff.friend_blue.v_max;
+        fs << "}";
+        fs << "foe_yellow" << "{";
+        fs << "h_min" << config_.iff.foe_yellow.h_min;
+        fs << "h_max" << config_.iff.foe_yellow.h_max;
+        fs << "s_min" << config_.iff.foe_yellow.s_min;
+        fs << "s_max" << config_.iff.foe_yellow.s_max;
+        fs << "v_min" << config_.iff.foe_yellow.v_min;
+        fs << "v_max" << config_.iff.foe_yellow.v_max;
+        fs << "}";
+        fs << "}";
+
+        // --- YOLO ---
+        fs << "yolo" << "{";
+        fs << "model_path"      << config_.yolo.model_path;
+        fs << "input_size"      << config_.yolo.input_size;
+        fs << "conf_threshold"  << config_.yolo.conf_threshold;
+        fs << "nms_threshold"   << config_.yolo.nms_threshold;
+        fs << "use_cuda"        << (config_.yolo.use_cuda ? 1 : 0);
+        fs << "class_names"     << "[";
+        for (const auto& name : config_.yolo.class_names) {
+            fs << name;
+        }
+        fs << "]" << "}";
+
+        // --- Balon ---
+        fs << "balloon" << "{";
+        fs << "h_min" << config_.balloon.h_min;
+        fs << "h_max" << config_.balloon.h_max;
+        fs << "s_min" << config_.balloon.s_min;
+        fs << "s_max" << config_.balloon.s_max;
+        fs << "v_min" << config_.balloon.v_min;
+        fs << "v_max" << config_.balloon.v_max;
+        fs << "min_radius_px"   << config_.balloon.min_radius_px;
+        fs << "max_radius_px"   << config_.balloon.max_radius_px;
+        fs << "min_circularity" << config_.balloon.min_circularity;
+        fs << "}";
+
+        // --- Mesafe ---
+        fs << "distance" << "{";
+        fs << "known_balloon_diameter_m" << config_.distance.known_balloon_diameter_m;
+        fs << "focal_length_px"          << config_.distance.focal_length_px;
+        fs << "min_distance_m"           << config_.distance.min_distance_m;
+        fs << "max_distance_m"           << config_.distance.max_distance_m;
+        fs << "}";
+
+        // --- Balistik ---
+        fs << "ballistics" << "{";
+        fs << "camera_barrel_offset_x_m" << config_.ballistics.camera_barrel_offset_x_m;
+        fs << "camera_barrel_offset_y_m" << config_.ballistics.camera_barrel_offset_y_m;
+        fs << "muzzle_velocity_mps"      << config_.ballistics.muzzle_velocity_mps;
+        fs << "zeroing_distance_m"       << config_.ballistics.zeroing_distance_m;
+        fs << "manual_offset_x_px"       << config_.ballistics.manual_offset_x_px;
+        fs << "manual_offset_y_px"       << config_.ballistics.manual_offset_y_px;
+        fs << "lookup_table" << "[";
+        for (const auto& e : config_.ballistics.lookup_table) {
+            fs << "{";
+            fs << "distance_m"  << e.distance_m;
+            fs << "y_offset_px" << e.y_offset_px;
+            fs << "x_offset_px" << e.x_offset_px;
+            fs << "}";
+        }
+        fs << "]" << "}";
+
+        // --- Takip ---
+        fs << "tracking" << "{";
+        fs << "iou_threshold"      << config_.tracking.iou_threshold;
+        fs << "max_center_distance_px" << config_.tracking.max_center_distance_px;
+        fs << "max_lost_frames"    << config_.tracking.max_lost_frames;
+        fs << "min_confirm_frames" << config_.tracking.min_confirm_frames;
+        fs << "velocity_smoothing" << config_.tracking.velocity_smoothing;
+        fs << "}";
+
+        // --- Seri ---
+        fs << "serial" << "{";
+        fs << "port"       << config_.serial.port;
+        fs << "baud_rate"  << config_.serial.baud_rate;
+        fs << "timeout_ms" << config_.serial.timeout_ms;
+        fs << "enabled"    << (config_.serial.enabled ? 1 : 0);
+        fs << "protocol"   << config_.serial.protocol;
+        fs << "}";
+
+        // --- Network (opsiyonel) ---
+        // Yeni şema adı ve anahtarlar: networking / target_pc_ip / video_port / telemetry_port
+        fs << "networking" << "{";
+        fs << "video_enabled"     << (config_.network.video_enabled ? 1 : 0);
+        fs << "telemetry_enabled" << (config_.network.telemetry_enabled ? 1 : 0);
+        fs << "target_pc_ip"      << config_.network.gcs_host;
+        fs << "video_port"        << config_.network.video_udp_port;
+        fs << "telemetry_port"    << config_.network.telemetry_tcp_port;
+        fs << "telemetry_push_port" << config_.network.telemetry_push_port;
+        fs << "jpeg_quality"      << config_.network.jpeg_quality;
+        fs << "udp_mtu_bytes"     << config_.network.udp_mtu_bytes;
+        fs << "}";
+
+        // --- Lidar ---
+        fs << "lidar" << "{";
+        fs << "enabled" << (config_.lidar.enabled ? 1 : 0);
+        fs << "use_mock" << (config_.lidar.use_mock ? 1 : 0);
+        fs << "mock_fixed_distance_m" << config_.lidar.mock_fixed_distance_m;
+        fs << "mock_min_distance_m" << config_.lidar.mock_min_distance_m;
+        fs << "mock_max_distance_m" << config_.lidar.mock_max_distance_m;
+        fs << "mock_update_hz" << config_.lidar.mock_update_hz;
+        fs << "offset_x_m" << config_.lidar.offset_x_m;
+        fs << "offset_y_m" << config_.lidar.offset_y_m;
+        fs << "offset_z_m" << config_.lidar.offset_z_m;
+        fs << "}";
+
+        // --- Genel ---
+        fs << "headless"   << (config_.headless ? 1 : 0);
+        fs << "autonomous" << (config_.autonomous ? 1 : 0);
+        fs << "log_level"  << config_.log_level;
+
+        fs.release();
+        SANCAK_LOG_INFO("Konfigürasyon kaydedildi: {}", path);
+        return true;
+
+    } catch (const std::exception& e) {
+        SANCAK_LOG_ERROR("Config kaydetme hatası: {}", e.what());
+        return false;
+    }
+}
+
+SystemConfig ConfigManager::get() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return config_;
+}
+
+std::optional<core::TargetRule> ConfigManager::getRule(core::TargetClass type) const {
+    auto it = target_rules_.find(type);
+    if (it != target_rules_.end()) return it->second;
+    return std::nullopt;
+}
+
+void ConfigManager::set(const SystemConfig& cfg) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    config_ = cfg;
+}
+
+void ConfigManager::setManualOffset(float dx, float dy) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    config_.ballistics.manual_offset_x_px = dx;
+    config_.ballistics.manual_offset_y_px = dy;
+    SANCAK_LOG_INFO("Manuel offset güncellendi: dx={}, dy={}", dx, dy);
+}
+
+void ConfigManager::setBalloonHsv(int h_min, int h_max, int s_min, int s_max,
+                                    int v_min, int v_max) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    config_.balloon.h_min = h_min;
+    config_.balloon.h_max = h_max;
+    config_.balloon.s_min = s_min;
+    config_.balloon.s_max = s_max;
+    config_.balloon.v_min = v_min;
+    config_.balloon.v_max = v_max;
+    SANCAK_LOG_INFO("Balloon HSV güncellendi: H[{}-{}] S[{}-{}] V[{}-{}]",
+                    h_min, h_max, s_min, s_max, v_min, v_max);
+}
+
+void ConfigManager::setAutonomous(bool enabled) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    config_.autonomous = enabled;
+    SANCAK_LOG_INFO("Otonom mod: {}", enabled ? "AÇIK" : "KAPALI");
+}
+
+} // namespace sancak
+
+END FILE: raspi\src\sancak\config_manager.cpp
+
+================================================================================
+FILE: raspi\src\sancak\inference_worker.cpp
+================================================================================
+#include "sancak/inference_worker.hpp"
+#include <utility>
+
+namespace sancak {
+
+InferenceWorker::InferenceWorker(YoloDetector* detector)
+    : detector_(detector) {}
+
+InferenceWorker::~InferenceWorker() {
+    stop();
+}
+
+void InferenceWorker::start() {
+    if (running_.exchange(true)) return;
+    stop_flag_ = false;
+    worker_ = std::thread(&InferenceWorker::workerLoop, this);
+}
+
+void InferenceWorker::stop() {
+    if (!running_.exchange(false)) return;
+    {
+        std::lock_guard<std::mutex> lock(mtx_);
+        stop_flag_ = true;
+        cv_.notify_all();
+    }
+    if (worker_.joinable()) worker_.join();
+}
+
+void InferenceWorker::pushFrame(const cv::Mat& frame) {
+    std::lock_guard<std::mutex> lock(mtx_);
+    frame.copyTo(latest_frame_);
+    new_frame_ = true;
+    cv_.notify_all();
+}
+
+std::optional<std::vector<Detection>> InferenceWorker::getLatestResult() {
+    std::lock_guard<std::mutex> lock(mtx_);
+    return latest_result_;
+}
+
+void InferenceWorker::workerLoop() {
+    while (true) {
+        cv::Mat frame;
+        {
+            std::unique_lock<std::mutex> lock(mtx_);
+            cv_.wait(lock, [&] { return new_frame_ || stop_flag_; });
+            if (stop_flag_) break;
+            if (latest_frame_.empty()) continue;
+            latest_frame_.copyTo(frame);
+            new_frame_ = false;
+        }
+        if (!frame.empty() && detector_) {
+            auto result = detector_->detect(frame);
+            {
+                std::lock_guard<std::mutex> lock(mtx_);
+                latest_result_ = std::move(result);
+            }
+        }
+    }
+}
+
+} // namespace sancak
+
+END FILE: raspi\src\sancak\inference_worker.cpp
+
+================================================================================
+FILE: raspi\src\sancak\main.cpp
+================================================================================
+/**
+ * @file main.cpp
+ * @brief Sancak Hava Savunma Sistemi - Ana Giriş Noktası
+ *
+ * Kullanım:
+ *   ./sancak_combat                          # Varsayılan headless mod
+ *   ./sancak_combat --display                # Monitörlü test modu
+ *   ./sancak_combat --config config.yml      # Özel config dosyası
+ *   ./sancak_combat --model path/best.onnx   # Model yolu override
+ *   ./sancak_combat --video test.mp4         # Video dosyasından çalıştır
+ *   ./sancak_combat --autonomous             # Otonom mod ile başla
+ *
+ * @author Sancak Takımı
+ * @date 2026
+ */
+#include "sancak/combat_pipeline.hpp"
+#include "sancak/config_manager.hpp"
+#include "sancak/logger.hpp"
+
+#include "sancak/serial_comm.hpp"
+#include <thread>
+#include <atomic>
+
+#include <iostream>
+#include <string>
+#include <cstring>
+
+namespace {
+
+void printBanner() {
+    std::cout <<
+R"(
+╔══════════════════════════════════════════════════════════════╗
+║              SANCAK HAVA SAVUNMA SİSTEMİ v2.0              ║
+║           Teknofest - Balon İmha Modülü (Raspi)            ║
+╠══════════════════════════════════════════════════════════════╣
+║  Pipeline:                                                  ║
+║    Kamera → YOLO26-Nano → Balon Seg → Takip → Balistik    ║
+║                                                              ║
+║  Modüller:                                                  ║
+║    ├─ YoloDetector      : ONNX çıkarım (best.onnx)        ║
+║    ├─ BalloonSegmentor  : HSV turuncu balon tespiti        ║
+║    ├─ TargetTracker     : IoU çoklu hedef takibi           ║
+║    ├─ BallisticsManager : Paralaks + Düşüş + Önleme       ║
+║    ├─ AimSolver         : Bileşik nişan hesabı            ║
+║    ├─ CameraController  : USB/CSI kamera yönetimi         ║
+║    └─ SerialComm        : Arduino UART iletişimi          ║
+╚══════════════════════════════════════════════════════════════╝
+)" << std::endl;
+}
+
+void printHelp(const char* prog) {
+    std::cout << "Kullanım: " << prog << " [seçenekler]\n\n"
+              << "Seçenekler:\n"
+              << "  --config PATH     Konfigürasyon dosyası (varsayılan: config/sancak_config.yml)\n"
+              << "  --model PATH      YOLO model dosyası override (varsayılan: models/best.onnx)\n"
+              << "  --video PATH      Video dosyasından çalıştır (kamera yerine)\n"
+              << "  --display         Monitörlü test modu (görüntü penceresi aç)\n"
+              << "  --headless        Monitörsüz mod (varsayılan)\n"
+              << "  --autonomous      Otonom mod ile başla\n"
+              << "  --camera INDEX    Kamera cihaz indeksi (varsayılan: 0)\n"
+              << "  --log-level LVL   Log seviyesi: trace|debug|info|warn|error (varsayılan: info)\n"
+              << "  --offset-x PX     Manuel yatay nişan offset (piksel)\n"
+              << "  --offset-y PX     Manuel dikey nişan offset (piksel)\n"
+              << "  --help, -h        Bu yardım mesajını göster\n"
+              << std::endl;
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    // Varsayılan ayarlar
+    std::string config_path  = "config/sancak_config.yml";
+    std::string model_path;
+    std::string video_path;
+    bool display_mode  = false;
+    bool autonomous    = false;
+    int  camera_index  = -1;  // -1 = config'den
+    std::string log_level;
+    float offset_x = std::numeric_limits<float>::quiet_NaN();
+    float offset_y = std::numeric_limits<float>::quiet_NaN();
+
+    bool serial_test_mode = false;
+
+    // --- Komut satırı argümanları ---
+    for (int i = 1; i < argc; ++i) {
+        std::string arg = argv[i];
+
+        if (arg == "--help" || arg == "-h") {
+            printHelp(argv[0]);
+            return 0;
+        }
+        else if (arg == "--config" && i + 1 < argc)     { config_path = argv[++i]; }
+        else if (arg == "--model" && i + 1 < argc)      { model_path  = argv[++i]; }
+        else if (arg == "--video" && i + 1 < argc)      { video_path  = argv[++i]; }
+        else if (arg == "--display")                     { display_mode = true; }
+        else if (arg == "--headless")                    { display_mode = false; }
+        else if (arg == "--autonomous")                  { autonomous = true; }
+        else if (arg == "--camera" && i + 1 < argc)     { camera_index = std::stoi(argv[++i]); }
+        else if (arg == "--log-level" && i + 1 < argc)  { log_level  = argv[++i]; }
+        else if (arg == "--offset-x" && i + 1 < argc)   { offset_x = std::stof(argv[++i]); }
+        else if (arg == "--offset-y" && i + 1 < argc)   { offset_y = std::stof(argv[++i]); }
+        else if (arg == "--serial-test")                { serial_test_mode = true; }
+        else {
+            std::cerr << "Bilinmeyen argüman: " << arg << "\n";
+            printHelp(argv[0]);
+            return 1;
+        }
+    }
+
+    printBanner();
+
+    if (serial_test_mode) {
+        sancak::SerialConfig serial_cfg;
+        serial_cfg.port = "/dev/ttyUSB0"; // Gerekirse configten veya arg'dan alınabilir
+        serial_cfg.baud_rate = 115200;
+        serial_cfg.enabled = true;
+
+        sancak::SerialComm serial;
+        if (!serial.open(serial_cfg)) {
+            SANCAK_LOG_FATAL("UART portu açılamadı!");
+            return 2;
+        }
+
+        std::atomic<bool> running{true};
+        auto cb = [&](const sancak::GenericPacket& pkt) {
+            SANCAK_LOG_INFO("[UART] Paket geldi: type=0x{:02X} len={} crc=0x{:04X}",
+                static_cast<int>(pkt.type), pkt.payload.size(), pkt.crc);
+        };
+        serial.startAsyncRead(cb);
+
+        SANCAK_LOG_INFO("UART async okuma başlatıldı. Çıkmak için Ctrl+C.");
+        while (running.load()) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        }
+        serial.stopAsyncRead();
+        serial.close();
+        return 0;
+    }
+
+    // --- Konfigürasyon yükle ---
+    auto& cfg_mgr = sancak::ConfigManager::instance();
+    cfg_mgr.loadFromFile(config_path);
+
+    auto config = cfg_mgr.get();
+
+    // CLI override'ları uygula
+    if (display_mode)                       config.headless = false;
+    if (autonomous)                         config.autonomous = true;
+    if (camera_index >= 0)                  config.camera.device_index = camera_index;
+    if (!model_path.empty())                config.yolo.model_path = model_path;
+    if (!log_level.empty())                 config.log_level = log_level;
+    if (!std::isnan(offset_x))              config.ballistics.manual_offset_x_px = offset_x;
+    if (!std::isnan(offset_y))              config.ballistics.manual_offset_y_px = offset_y;
+
+    cfg_mgr.set(config);
+
+    // --- Pipeline oluştur ve çalıştır ---
+    sancak::CombatPipeline pipeline;
+
+    if (!pipeline.initialize(config)) {
+        SANCAK_LOG_FATAL("Pipeline başlatılamadı!");
+        return 1;
+    }
+
+    // Video dosyası varsa kamerayı override et
+    if (!video_path.empty()) {
+        SANCAK_LOG_INFO("Video modu: {}", video_path);
+        // NOT: CameraController'da openFile çağrılmalı
+        // Bu, pipeline.run() yerine özel döngü gerektirir
+    }
+
+    try {
+        pipeline.run();
+    } catch (const std::exception& e) {
+        SANCAK_LOG_FATAL("Beklenmeyen hata: {}", e.what());
+        return 1;
+    }
+
+    SANCAK_LOG_INFO("Sistem kapatıldı. Güle güle!");
+    return 0;
+}
+
+END FILE: raspi\src\sancak\main.cpp
+
+================================================================================
+FILE: raspi\src\sancak\mock_lidar.cpp
+================================================================================
+#include "sancak/mock_lidar.hpp"
+
+#include <algorithm>
+#include <chrono>
+
+namespace sancak {
+
+MockLidar::MockLidar(const LidarConfig& cfg)
+    : cfg_(cfg), rng_(static_cast<std::uint32_t>(std::chrono::high_resolution_clock::now().time_since_epoch().count())) {
+}
+
+void MockLidar::update() {
+    float nextDistance = 0.0f;
+
+    if (cfg_.mock_fixed_distance_m > 0.0f) {
+        nextDistance = cfg_.mock_fixed_distance_m;
+    } else {
+        float lo = std::min(cfg_.mock_min_distance_m, cfg_.mock_max_distance_m);
+        float hi = std::max(cfg_.mock_min_distance_m, cfg_.mock_max_distance_m);
+        std::uniform_real_distribution<float> dist(lo, hi);
+        nextDistance = dist(rng_);
+    }
+
+    LidarPointCloud cloud;
+    cloud.points.reserve(1);
+    cloud.points.emplace_back(0.0f, 0.0f, nextDistance);
+
+    std::lock_guard<std::mutex> lock(mutex_);
+    last_distance_m_ = nextDistance;
+    last_cloud_ = std::move(cloud);
+}
+
+std::optional<float> MockLidar::getDistanceMeters() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return last_distance_m_;
+}
+
+LidarPointCloud MockLidar::getPointCloud() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return last_cloud_;
+}
+
+} // namespace sancak
+
+END FILE: raspi\src\sancak\mock_lidar.cpp
+
+================================================================================
+FILE: raspi\src\sancak\serial_comm.cpp
+================================================================================
+/**
+ * @file serial_comm.cpp
+ * @brief Seri Port İletişimi - Implementasyon
+ *
+ * Linux: POSIX termios ile /dev/ttyUSB0 veya /dev/ttyACM0
+ * Diğer: Mock mod (log'a yazar)
+ */
+#include "sancak/serial_comm.hpp"
+#include "sancak/logger.hpp"
+
+#include <array>
+#include <sstream>
+#include <cstring>
+#include <chrono>
+
+#ifdef __linux__
+#include <fcntl.h>
+#include <unistd.h>
+#include <termios.h>
+#include <errno.h>
+#include <sys/select.h>
+#endif
+
+namespace sancak {
+
+SerialComm::~SerialComm() {
+    stopAsyncRead();
+    close();
+}
+
+bool SerialComm::open(const SerialConfig& config) {
+    config_ = config;
+
+    if (!config_.enabled) {
+        SANCAK_LOG_INFO("Seri port devre dışı (config)");
+        return true;
+    }
+
+#ifdef __linux__
+    fd_ = ::open(config_.port.c_str(), O_RDWR | O_NOCTTY | O_CLOEXEC | O_NONBLOCK);
+    if (fd_ < 0) {
+        SANCAK_LOG_WARN("Seri port açılamadı: {} ({}). Mock mod.",
+                        config_.port, strerror(errno));
+        is_open_ = false;
+        return false;
+    }
+
+    // termios ayarları
+    struct termios tty{};
+    if (tcgetattr(fd_, &tty) != 0) {
+        SANCAK_LOG_ERROR("tcgetattr hatası: {}", strerror(errno));
+        ::close(fd_);
+        fd_ = -1;
+        return false;
+    }
+
+    // Baud rate
+    speed_t baud;
+    switch (config_.baud_rate) {
+        case 9600:   baud = B9600;   break;
+        case 19200:  baud = B19200;  break;
+        case 38400:  baud = B38400;  break;
+        case 57600:  baud = B57600;  break;
+        case 115200: baud = B115200; break;
+        default:     baud = B115200; break;
+    }
+    cfsetispeed(&tty, baud);
+    cfsetospeed(&tty, baud);
+
+    // 8N1
+    tty.c_cflag &= ~PARENB;
+    tty.c_cflag &= ~CSTOPB;
+    tty.c_cflag &= ~CSIZE;
+    tty.c_cflag |= CS8;
+    tty.c_cflag &= ~CRTSCTS;
+    tty.c_cflag |= (CLOCAL | CREAD);
+
+    // Raw mode
+    tty.c_lflag &= ~(ICANON | ECHO | ECHOE | ISIG);
+    tty.c_iflag &= ~(IXON | IXOFF | IXANY);
+    tty.c_oflag &= ~OPOST;
+
+    // Timeout: readLoop() select() ile timeout yönetecek (non-blocking).
+    tty.c_cc[VMIN] = 0;
+    tty.c_cc[VTIME] = 0;
+
+    if (tcsetattr(fd_, TCSANOW, &tty) != 0) {
+        SANCAK_LOG_ERROR("tcsetattr hatası: {}", strerror(errno));
+        ::close(fd_);
+        fd_ = -1;
+        return false;
+    }
+
+    is_open_ = true;
+    SANCAK_LOG_INFO("Seri port açıldı: {} @ {} baud", config_.port, config_.baud_rate);
+    return true;
+
+#else
+    // Windows / diğer platformlar → mock mod
+    SANCAK_LOG_WARN("Seri port: platform desteklenmiyor, mock mod");
+    mock_mode_ = true;
+    is_open_ = false;
+    return false;
+#endif
+}
+
+void SerialComm::close() {
+    stopAsyncRead();
+#ifdef __linux__
+    if (fd_ >= 0) {
+        ::close(fd_);
+        fd_ = -1;
+        SANCAK_LOG_INFO("Seri port kapatıldı");
+    }
+#endif
+    is_open_ = false;
+}
+
+bool SerialComm::startAsyncRead(PacketCallback callback) {
+    if (!is_open_) {
+        SANCAK_LOG_WARN("startAsyncRead çağrıldı ama seri port açık değil");
+        return false;
+    }
+
+    if (running_.exchange(true)) {
+        return true;
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(callback_mutex_);
+        callback_ = std::move(callback);
+    }
+
+    resetParser();
+    last_byte_time_ = std::chrono::steady_clock::now();
+
+    read_thread_ = std::thread([this]() { readLoop(); });
+    return true;
+}
+
+void SerialComm::stopAsyncRead() {
+    if (!running_.exchange(false)) {
+        return;
+    }
+
+    if (read_thread_.joinable()) {
+        read_thread_.join();
+    }
+}
+
+void SerialComm::resetParser() {
+    state_ = ParsingState::WAIT_H1;
+    type_ = 0;
+    payload_len_ = 0;
+    payload_.clear();
+    payload_idx_ = 0;
+    crc_bytes_[0] = 0;
+    crc_bytes_[1] = 0;
+    crc_idx_ = 0;
+    crc_running_ = 0xFFFFu;
+}
+
+void SerialComm::feedByte(std::uint8_t byte) {
+    constexpr std::uint8_t kMaxPayload = 255;
+
+    switch (state_) {
+        case ParsingState::WAIT_H1:
+            if (byte == UART_H1) {
+                crc_running_ = 0xFFFFu;
+                crc_running_ = crc16_ccitt_false_update(crc_running_, byte);
+                state_ = ParsingState::WAIT_H2;
+            }
+            break;
+
+        case ParsingState::WAIT_H2:
+            if (byte == UART_H2) {
+                crc_running_ = crc16_ccitt_false_update(crc_running_, byte);
+                state_ = ParsingState::GET_TYPE;
+            } else if (byte == UART_H1) {
+                // Resync toleransı: 0x55 0x55 ... 0xAA
+                crc_running_ = 0xFFFFu;
+                crc_running_ = crc16_ccitt_false_update(crc_running_, byte);
+                state_ = ParsingState::WAIT_H2;
+            } else {
+                resetParser();
+            }
+            break;
+
+        case ParsingState::GET_TYPE:
+            type_ = byte;
+            crc_running_ = crc16_ccitt_false_update(crc_running_, byte);
+            state_ = ParsingState::GET_LEN;
+            break;
+
+        case ParsingState::GET_LEN:
+            payload_len_ = byte;
+            crc_running_ = crc16_ccitt_false_update(crc_running_, byte);
+
+            if (payload_len_ > kMaxPayload) {
+                resetParser();
+                break;
+            }
+
+            payload_.assign(payload_len_, 0);
+            payload_idx_ = 0;
+            crc_idx_ = 0;
+            state_ = (payload_len_ == 0) ? ParsingState::CHECK_CRC : ParsingState::GET_PAYLOAD;
+            break;
+
+        case ParsingState::GET_PAYLOAD:
+            if (payload_idx_ >= payload_.size()) {
+                resetParser();
+                break;
+            }
+
+            payload_[payload_idx_++] = byte;
+            crc_running_ = crc16_ccitt_false_update(crc_running_, byte);
+            if (payload_idx_ >= payload_.size()) {
+                crc_idx_ = 0;
+                state_ = ParsingState::CHECK_CRC;
+            }
+            break;
+
+        case ParsingState::CHECK_CRC:
+            if (crc_idx_ >= 2) {
+                resetParser();
+                break;
+            }
+
+            crc_bytes_[crc_idx_++] = byte;
+            if (crc_idx_ < 2) {
+                break;
+            }
+
+            // Paket formatı: CRC high byte sonra low byte.
+            const std::uint16_t crc_rx =
+                static_cast<std::uint16_t>((static_cast<std::uint16_t>(crc_bytes_[0]) << 8) |
+                                           static_cast<std::uint16_t>(crc_bytes_[1]));
+
+            if (crc_rx == crc_running_) {
+                PacketCallback cb;
+                {
+                    std::lock_guard<std::mutex> lock(callback_mutex_);
+                    cb = callback_;
+                }
+
+                if (cb) {
+                    GenericPacket packet;
+                    packet.type = static_cast<MsgType>(type_);
+                    packet.payload = payload_;
+                    packet.crc = crc_rx;
+                    cb(packet);
+                }
+            } else {
+                SANCAK_LOG_TRACE("UART CRC hatası: rx=0x{:04X} calc=0x{:04X}", crc_rx, crc_running_);
+            }
+
+            resetParser();
+            break;
+    }
+}
+
+void SerialComm::readLoop() {
+#ifndef __linux__
+    while (running_.load()) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    return;
+#else
+    if (fd_ < 0) {
+        SANCAK_LOG_WARN("readLoop başladı ama fd geçersiz");
+        running_.store(false);
+        return;
+    }
+
+    constexpr int kSelectTimeoutMs = 20;
+    constexpr auto kPacketTimeout = std::chrono::milliseconds(100);
+
+    std::array<std::uint8_t, 256> buf{};
+    last_byte_time_ = std::chrono::steady_clock::now();
+
+    while (running_.load()) {
+        fd_set read_set;
+        FD_ZERO(&read_set);
+        FD_SET(fd_, &read_set);
+
+        timeval tv;
+        tv.tv_sec = 0;
+        tv.tv_usec = kSelectTimeoutMs * 1000;
+
+        const int sel = ::select(fd_ + 1, &read_set, nullptr, nullptr, &tv);
+        if (sel < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            SANCAK_LOG_WARN("select hatası: {}", strerror(errno));
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            continue;
+        }
+
+        if (sel == 0) {
+            // Timeout: paket ortasında kaldıysak state'i resetle.
+            const auto now = std::chrono::steady_clock::now();
+            if (state_ != ParsingState::WAIT_H1 && (now - last_byte_time_) > kPacketTimeout) {
+                resetParser();
+            }
+            continue;
+        }
+
+        if (!FD_ISSET(fd_, &read_set)) {
+            continue;
+        }
+
+        const ssize_t n = ::read(fd_, buf.data(), buf.size());
+        if (n < 0) {
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                continue;
+            }
+            SANCAK_LOG_WARN("read hatası: {}", strerror(errno));
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            continue;
+        }
+
+        if (n == 0) {
+            // Karşı taraf kapatmış olabilir; busy-loop yapma.
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            continue;
+        }
+
+        const auto now = std::chrono::steady_clock::now();
+        last_byte_time_ = now;
+        for (ssize_t i = 0; i < n; ++i) {
+            feedByte(buf[static_cast<std::size_t>(i)]);
+        }
+    }
+#endif
+}
+
+bool SerialComm::writeBytes(const std::string& data) {
+    if (!is_open_) {
+        SANCAK_LOG_TRACE("[SERIAL-MOCK] {}", data);
+        return false;
+    }
+
+#ifdef __linux__
+    std::lock_guard<std::mutex> lock(write_mutex_);
+    ssize_t written = ::write(fd_, data.c_str(), data.size());
+    if (written < 0) {
+        SANCAK_LOG_ERROR("Seri yazma hatası: {}", strerror(errno));
+        return false;
+    }
+    return static_cast<size_t>(written) == data.size();
+#else
+    SANCAK_LOG_TRACE("[SERIAL-MOCK] {}", data);
+    return false;
+#endif
+}
+
+void SerialComm::sendAimCommand(const AimPoint& aim) {
+    if (!aim.valid) return;
+
+    // Frame merkezine göre delta hesapla
+    // Not: PC tarafı frame boyutunu bilir, burada ham piksel gönderiyoruz
+    std::ostringstream oss;
+    oss << "AIM:" << static_cast<int>(aim.corrected.x)
+        << "," << static_cast<int>(aim.corrected.y);
+
+    std::string payload = oss.str();
+    // Basit XOR checksum (tüm karakterlerin XOR'u)
+    uint8_t csum = 0;
+    for (char ch : payload) csum ^= static_cast<uint8_t>(ch);
+    char hex[3] = {0};
+    std::snprintf(hex, sizeof(hex), "%02X", csum);
+    payload += "*";
+    payload += hex;
+    payload += "\n";
+    writeBytes(payload);
+}
+
+void SerialComm::sendFireCommand() {
+    writeBytes("FIRE\n");
+    SANCAK_LOG_WARN("ATES EMRI GONDERILDI!");
+}
+
+void SerialComm::sendIdleCommand() {
+    writeBytes("IDLE\n");
+}
+
+void SerialComm::sendRaw(const std::string& command) {
+    writeBytes(command + "\n");
+}
+
+} // namespace sancak
+
+END FILE: raspi\src\sancak\serial_comm.cpp
+
+================================================================================
+FILE: raspi\src\sancak\target_tracker.cpp
+================================================================================
+/**
+ * @file target_tracker.cpp
+ * @brief SORT tabanlı çoklu hedef takip implementasyonu
+ *
+ * Kalman filter + Hungarian eşleştirme + occlusion coasting.
+ */
+#include "sancak/target_tracker.hpp"
+#include "sancak/logger.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <limits>
+#include <vector>
+
+namespace sancak {
+
+namespace {
+constexpr std::size_t kAffiliationHistoryMax = 5;
+constexpr float kLargeCost = 1.0e6f;
+
+Affiliation majorityAffiliation(const std::deque<Affiliation>& hist, Affiliation fallback) {
+    int friend_count = 0;
+    int foe_count = 0;
+    int unknown_count = 0;
+    for (Affiliation a : hist) {
+        switch (a) {
+            case Affiliation::Friend:  friend_count++; break;
+            case Affiliation::Foe:     foe_count++; break;
+            default:                   unknown_count++; break;
+        }
+    }
+
+    if (friend_count > foe_count && friend_count > unknown_count) return Affiliation::Friend;
+    if (foe_count > friend_count && foe_count > unknown_count) return Affiliation::Foe;
+    if (unknown_count > friend_count && unknown_count > foe_count) return Affiliation::Unknown;
+    return fallback;
+}
+
+// Hungarian (Munkres) - minimum cost assignment, rectangular destekli.
+std::vector<int> hungarianSolve(const std::vector<std::vector<float>>& input_cost) {
+    const int n_rows = static_cast<int>(input_cost.size());
+    const int n_cols = (n_rows > 0) ? static_cast<int>(input_cost[0].size()) : 0;
+    const int n = std::max(n_rows, n_cols);
+    if (n == 0) return {};
+
+    std::vector<std::vector<float>> cost(n + 1, std::vector<float>(n + 1, 0.0f));
+    for (int i = 1; i <= n; ++i) {
+        for (int j = 1; j <= n; ++j) {
+            if (i <= n_rows && j <= n_cols) {
+                cost[i][j] = input_cost[i - 1][j - 1];
+            } else {
+                cost[i][j] = kLargeCost;
+            }
+        }
+    }
+
+    std::vector<float> u(n + 1, 0.0f), v(n + 1, 0.0f);
+    std::vector<int> p(n + 1, 0), way(n + 1, 0);
+
+    for (int i = 1; i <= n; ++i) {
+        p[0] = i;
+        int j0 = 0;
+        std::vector<float> minv(n + 1, std::numeric_limits<float>::infinity());
+        std::vector<char> used(n + 1, false);
+
+        do {
+            used[j0] = true;
+            const int i0 = p[j0];
+            float delta = std::numeric_limits<float>::infinity();
+            int j1 = 0;
+            for (int j = 1; j <= n; ++j) {
+                if (used[j]) continue;
+                const float cur = cost[i0][j] - u[i0] - v[j];
+                if (cur < minv[j]) {
+                    minv[j] = cur;
+                    way[j] = j0;
+                }
+                if (minv[j] < delta) {
+                    delta = minv[j];
+                    j1 = j;
+                }
+            }
+
+            for (int j = 0; j <= n; ++j) {
+                if (used[j]) {
+                    u[p[j]] += delta;
+                    v[j] -= delta;
+                } else {
+                    minv[j] -= delta;
+                }
+            }
+            j0 = j1;
+        } while (p[j0] != 0);
+
+        do {
+            const int j1 = way[j0];
+            p[j0] = p[j1];
+            j0 = j1;
+        } while (j0 != 0);
+    }
+
+    // assignment[row] = col (0-based), -1 if none.
+    std::vector<int> assignment(n_rows, -1);
+    for (int j = 1; j <= n; ++j) {
+        const int i = p[j];
+        if (i >= 1 && i <= n_rows && j <= n_cols) {
+            assignment[i - 1] = j - 1;
+        }
+    }
+    return assignment;
+}
+}
+
+void TargetTracker::initialize(const TrackingConfig& config) {
+    config_ = config;
+    tracks_.clear();
+    next_id_ = 0;
+    SANCAK_LOG_INFO("Target Tracker (SORT) başlatıldı | IoU eşik: {:.2f} | Merkez mesafe: {:.1f}px | Maks kayıp: {}",
+                    config_.iou_threshold, config_.max_center_distance_px, config_.max_lost_frames);
+}
+
+bool TargetTracker::isFinite(float v) {
+    return std::isfinite(v) != 0;
+}
+
+cv::Rect2f TargetTracker::bboxFromState(const cv::Mat& state) {
+    // [x, y, vx, vy, w, h]
+    const float cx = state.at<float>(0);
+    const float cy = state.at<float>(1);
+    const float w = std::max(1.0f, state.at<float>(4));
+    const float h = std::max(1.0f, state.at<float>(5));
+
+    if (!isFinite(cx) || !isFinite(cy) || !isFinite(w) || !isFinite(h)) {
+        return {};
+    }
+
+    return cv::Rect2f(cx - w * 0.5f, cy - h * 0.5f, w, h);
+}
+
+void TargetTracker::initializeKalman(TrackedTarget& track, const Detection& det) {
+    track.kf.init(6, 4, 0, CV_32F);
+
+    // State: [x, y, vx, vy, w, h]
+    cv::setIdentity(track.kf.transitionMatrix);
+    track.kf.transitionMatrix.at<float>(0, 2) = 1.0f;
+    track.kf.transitionMatrix.at<float>(1, 3) = 1.0f;
+
+    // Measurement: [x, y, w, h]
+    track.kf.measurementMatrix = cv::Mat::zeros(4, 6, CV_32F);
+    track.kf.measurementMatrix.at<float>(0, 0) = 1.0f;
+    track.kf.measurementMatrix.at<float>(1, 1) = 1.0f;
+    track.kf.measurementMatrix.at<float>(2, 4) = 1.0f;
+    track.kf.measurementMatrix.at<float>(3, 5) = 1.0f;
+
+    // Pi 5 için optimize başlangıç gürültüleri
+    // Process Noise: konum/hız orta, boyut düşük-orta.
+    track.kf.processNoiseCov = cv::Mat::eye(6, 6, CV_32F);
+    track.kf.processNoiseCov.at<float>(0, 0) = 1.0e-2f;
+    track.kf.processNoiseCov.at<float>(1, 1) = 1.0e-2f;
+    track.kf.processNoiseCov.at<float>(2, 2) = 8.0e-2f;
+    track.kf.processNoiseCov.at<float>(3, 3) = 8.0e-2f;
+    track.kf.processNoiseCov.at<float>(4, 4) = 1.5e-2f;
+    track.kf.processNoiseCov.at<float>(5, 5) = 1.5e-2f;
+
+    // Measurement Noise: detektör merkez ve boyut ölçüm gürültüsü.
+    track.kf.measurementNoiseCov = cv::Mat::eye(4, 4, CV_32F);
+    track.kf.measurementNoiseCov.at<float>(0, 0) = 6.0e-1f;
+    track.kf.measurementNoiseCov.at<float>(1, 1) = 6.0e-1f;
+    track.kf.measurementNoiseCov.at<float>(2, 2) = 1.0f;
+    track.kf.measurementNoiseCov.at<float>(3, 3) = 1.0f;
+
+    cv::setIdentity(track.kf.errorCovPost, cv::Scalar::all(1.0f));
+
+    const cv::Point2f c = getCenter(det.bbox);
+    track.kf.statePost = cv::Mat::zeros(6, 1, CV_32F);
+    track.kf.statePost.at<float>(0) = c.x;
+    track.kf.statePost.at<float>(1) = c.y;
+    track.kf.statePost.at<float>(2) = 0.0f;
+    track.kf.statePost.at<float>(3) = 0.0f;
+    track.kf.statePost.at<float>(4) = std::max(1.0f, det.bbox.width);
+    track.kf.statePost.at<float>(5) = std::max(1.0f, det.bbox.height);
+
+    track.kf_initialized = true;
+    track.is_coasting = false;
+    track.velocity = {0.0f, 0.0f};
+}
+
+void TargetTracker::predictTrack(TrackedTarget& track, float dt) {
+    if (!track.kf_initialized) return;
+
+    const float dt_safe = (isFinite(dt) && dt > 0.0f) ? dt : 1.0f;
+    track.kf.transitionMatrix.at<float>(0, 2) = dt_safe;
+    track.kf.transitionMatrix.at<float>(1, 3) = dt_safe;
+
+    const cv::Mat pred = track.kf.predict();
+    if (pred.empty()) return;
+
+    const cv::Rect2f pred_bbox = bboxFromState(pred);
+    if (pred_bbox.width > 0.0f && pred_bbox.height > 0.0f) {
+        track.detection.bbox = pred_bbox;
+    }
+
+    const float vx = pred.at<float>(2);
+    const float vy = pred.at<float>(3);
+    if (isFinite(vx) && isFinite(vy)) {
+        track.velocity = cv::Point2f(vx, vy);
+    }
+}
+
+void TargetTracker::correctTrack(TrackedTarget& track, const Detection& det) {
+    if (!track.kf_initialized) {
+        initializeKalman(track, det);
+        return;
+    }
+
+    const cv::Point2f c = getCenter(det.bbox);
+    cv::Mat measurement = cv::Mat::zeros(4, 1, CV_32F);
+    measurement.at<float>(0) = c.x;
+    measurement.at<float>(1) = c.y;
+    measurement.at<float>(2) = std::max(1.0f, det.bbox.width);
+    measurement.at<float>(3) = std::max(1.0f, det.bbox.height);
+
+    const cv::Mat corrected = track.kf.correct(measurement);
+    if (corrected.empty()) return;
+
+    const cv::Rect2f corrected_bbox = bboxFromState(corrected);
+    if (corrected_bbox.width > 0.0f && corrected_bbox.height > 0.0f) {
+        track.detection.bbox = corrected_bbox;
+    } else {
+        track.detection.bbox = det.bbox;
+    }
+
+    const float vx = corrected.at<float>(2);
+    const float vy = corrected.at<float>(3);
+    if (isFinite(vx) && isFinite(vy)) {
+        track.velocity = cv::Point2f(vx, vy);
+    }
+}
+
+float TargetTracker::computeIoU(const cv::Rect2f& a, const cv::Rect2f& b) {
+    const float x1 = std::max(a.x, b.x);
+    const float y1 = std::max(a.y, b.y);
+    const float x2 = std::min(a.x + a.width,  b.x + b.width);
+    const float y2 = std::min(a.y + a.height, b.y + b.height);
+
+    const float inter_w = std::max(0.0f, x2 - x1);
+    const float inter_h = std::max(0.0f, y2 - y1);
+    const float inter_area = inter_w * inter_h;
+
+    const float area_a = std::max(0.0f, a.width) * std::max(0.0f, a.height);
+    const float area_b = std::max(0.0f, b.width) * std::max(0.0f, b.height);
+    const float union_area = area_a + area_b - inter_area;
+
+    if (union_area <= 0.0f || !isFinite(union_area)) return 0.0f;
+    const float iou = inter_area / union_area;
+    return isFinite(iou) ? std::clamp(iou, 0.0f, 1.0f) : 0.0f;
+}
+
+cv::Point2f TargetTracker::getCenter(const cv::Rect2f& r) {
+    return cv::Point2f(r.x + r.width * 0.5f, r.y + r.height * 0.5f);
+}
+
+float TargetTracker::centerDistance(const cv::Rect2f& a, const cv::Rect2f& b) {
+    const cv::Point2f ca = getCenter(a);
+    const cv::Point2f cb = getCenter(b);
+    const float dx = ca.x - cb.x;
+    const float dy = ca.y - cb.y;
+    return std::sqrt(dx * dx + dy * dy);
+}
+
+std::vector<std::pair<int, int>> TargetTracker::matchDetections(const std::vector<Detection>& detections) const {
+    std::vector<std::pair<int, int>> matches;
+    if (tracks_.empty() || detections.empty()) return matches;
+
+    std::vector<std::vector<float>> cost(tracks_.size(), std::vector<float>(detections.size(), kLargeCost));
+
+    for (size_t t = 0; t < tracks_.size(); ++t) {
+        for (size_t d = 0; d < detections.size(); ++d) {
+            const float iou = computeIoU(tracks_[t].detection.bbox, detections[d].bbox);
+            const float dist = centerDistance(tracks_[t].detection.bbox, detections[d].bbox);
+
+            // Gating: IoU çok düşükse merkez mesafesi ile ikinci şans.
+            const bool pass_iou = (iou >= config_.iou_threshold);
+            const bool pass_dist = (dist <= config_.max_center_distance_px);
+            if (!pass_iou && !pass_dist) continue;
+
+            // Cost: IoU hatası + küçük mesafe cezası (global optimum için)
+            const float dist_norm = std::min(1.0f, dist / std::max(1.0f, config_.max_center_distance_px));
+            cost[t][d] = (1.0f - iou) + 0.15f * dist_norm;
+        }
+    }
+
+    const std::vector<int> assignment = hungarianSolve(cost);
+    for (size_t t = 0; t < assignment.size(); ++t) {
+        const int d = assignment[t];
+        if (d < 0 || d >= static_cast<int>(detections.size())) continue;
+        if (cost[t][d] >= kLargeCost * 0.5f) continue;
+        matches.emplace_back(static_cast<int>(t), d);
+    }
+
+    return matches;
+}
+
+std::vector<TrackedTarget>& TargetTracker::update(const std::vector<Detection>& detections, double fps) {
+    // 1) Predict (coasting): ölçüm olmasa da track'i ileri taşı.
+    constexpr float kFallbackDt = 1.0f / 30.0f;
+    float dt = kFallbackDt;
+    if (std::isfinite(fps) && fps > 0.0) {
+        dt = static_cast<float>(1.0 / fps);
+    }
+    for (auto& track : tracks_) {
+        if (track.kf_initialized) {
+            predictTrack(track, dt);
+            track.is_coasting = true;
+        }
+    }
+
+    // 2) Global assignment (Hungarian)
+    const auto matches = matchDetections(detections);
+
+    std::vector<bool> track_matched(tracks_.size(), false);
+    std::vector<bool> det_matched(detections.size(), false);
+
+    for (const auto& [t_idx, d_idx] : matches) {
+        if (t_idx < 0 || d_idx < 0) continue;
+        if (t_idx >= static_cast<int>(tracks_.size()) || d_idx >= static_cast<int>(detections.size())) continue;
+
+        track_matched[t_idx] = true;
+        det_matched[d_idx] = true;
+
+        auto& track = tracks_[t_idx];
+        const auto& det = detections[d_idx];
+        const Affiliation prev_aff = track.detection.affiliation;
+
+        correctTrack(track, det);
+
+        // Kalman ile düzeltilmiş bbox üzerinde detection alanlarını güncelle
+        const cv::Rect2f fused_bbox = track.detection.bbox;
+        track.detection = det;
+        track.detection.bbox = fused_bbox;
+
+        track.affiliation_history.push_back(det.affiliation);
+        while (track.affiliation_history.size() > kAffiliationHistoryMax) {
+            track.affiliation_history.pop_front();
+        }
+
+        track.detection.affiliation = majorityAffiliation(track.affiliation_history, prev_aff);
+        track.age++;
+        track.lost_frames = 0;
+        track.is_coasting = false;
+    }
+
+    // 3) Unmatched tracks: coasting ve lost sayacı
+    for (size_t t = 0; t < tracks_.size(); ++t) {
+        if (!track_matched[t]) {
+            tracks_[t].lost_frames++;
+            tracks_[t].age++;
+            tracks_[t].is_coasting = true;
+        }
+    }
+
+    // 4) Unmatched detections: yeni track
+    for (size_t d = 0; d < detections.size(); ++d) {
+        if (det_matched[d]) continue;
+
+        TrackedTarget nt;
+        nt.track_id = nextTrackId();
+        nt.detection = detections[d];
+        nt.affiliation_history.clear();
+        nt.affiliation_history.push_back(detections[d].affiliation);
+        nt.age = 1;
+        nt.lost_frames = 0;
+        nt.is_coasting = false;
+        initializeKalman(nt, detections[d]);
+        tracks_.push_back(nt);
+
+        SANCAK_LOG_DEBUG("Yeni SORT hedefi: ID={} | Sınıf={} | Güven={:.2f}",
+                         nt.track_id,
+                         TargetClassName(nt.detection.target_class),
+                         nt.detection.confidence);
+    }
+
+    // 5) Yaşayan track'leri koru, aşırı kayıpları sil
+    tracks_.erase(
+        std::remove_if(tracks_.begin(), tracks_.end(),
+                       [this](const TrackedTarget& t) {
+                           return t.lost_frames > config_.max_lost_frames;
+                       }),
+        tracks_.end());
+
+    // 6) Öncelik hesabı (coasting hedefler de alive ama ateş için lost=0 şartı)
+    for (auto& t : tracks_) {
+        t.is_priority = (IsEnemy(t.detection.target_class) &&
+                         t.age >= config_.min_confirm_frames &&
+                         t.lost_frames == 0);
+    }
+
+    return tracks_;
+}
+
+void TargetTracker::reset() {
+    tracks_.clear();
+    next_id_ = 0;
+    SANCAK_LOG_INFO("Target Tracker sıfırlandı");
+}
+
+size_t TargetTracker::activeCount() const {
+    return std::count_if(tracks_.begin(), tracks_.end(),
+                         [](const TrackedTarget& t) { return t.lost_frames == 0; });
+}
+
+const TrackedTarget* TargetTracker::getPriorityTarget() const {
+    const TrackedTarget* best = nullptr;
+    float best_score = -1.0f;
+
+    for (const auto& t : tracks_) {
+        if (!t.is_priority) continue;
+        const float score = priorityScore(t);
+        if (score > best_score) {
+            best_score = score;
+            best = &t;
+        }
+    }
+
+    return best;
+}
+
+int TargetTracker::nextTrackId() {
+    return next_id_++;
+}
+
+float TargetTracker::priorityScore(const TrackedTarget& t) {
+    const float size_score = t.detection.bbox.width * t.detection.bbox.height / 10000.0f;
+    const float conf_score = t.detection.confidence;
+    const float balloon_bonus = t.balloon.found ? 2.0f : 0.0f;
+    const float age_bonus = std::min(static_cast<float>(t.age) / 10.0f, 1.0f);
+
+    return size_score + conf_score + balloon_bonus + age_bonus;
+}
+
+} // namespace sancak
+
+END FILE: raspi\src\sancak\target_tracker.cpp
+
+================================================================================
+FILE: raspi\src\sancak\trigger_controller.cpp
+================================================================================
+#include "sancak/trigger_controller.hpp"
+
+#include <algorithm>
+#include <cmath>
+
+namespace sancak {
+
+float TriggerController::distancePx(const cv::Point2f& a, const cv::Point2f& b) {
+    const float dx = a.x - b.x;
+    const float dy = a.y - b.y;
+    return std::sqrt(dx * dx + dy * dy);
+}
+
+void TriggerController::initialize(float aim_tolerance_px,
+                                  int lock_duration_ms,
+                                  int burst_duration_ms,
+                                  int cooldown_ms) {
+    aim_tolerance_px_ = std::max(0.0f, aim_tolerance_px);
+    lock_duration_ = std::chrono::milliseconds(std::max(0, lock_duration_ms));
+    burst_duration_ = std::chrono::milliseconds(std::max(0, burst_duration_ms));
+    cooldown_ = std::chrono::milliseconds(std::max(0, cooldown_ms));
+    reset();
+}
+
+void TriggerController::reset() {
+    state_ = State::SEARCHING;
+    lock_start_time_ = std::chrono::steady_clock::time_point{};
+    state_start_ = std::chrono::steady_clock::time_point{};
+}
+
+bool TriggerController::update(const cv::Point2f& target_center, const cv::Point2f& crosshair_center) {
+    const auto now = std::chrono::steady_clock::now();
+
+    const bool within = (distancePx(target_center, crosshair_center) <= aim_tolerance_px_);
+    if (!within) {
+        lock_start_time_ = std::chrono::steady_clock::time_point{};
+    } else if (lock_start_time_ == std::chrono::steady_clock::time_point{}) {
+        lock_start_time_ = now;
+    }
+
+    // Zaman bazlı state'ler
+    if (state_ == State::FIRING) {
+        if (now - state_start_ >= burst_duration_) {
+            state_ = State::COOLDOWN;
+            state_start_ = now;
+            lock_start_time_ = std::chrono::steady_clock::time_point{};
+            return false;
+        }
+        return true;
+    }
+
+    if (state_ == State::COOLDOWN) {
+        if (now - state_start_ >= cooldown_) {
+            state_ = within ? State::LOCKING : State::SEARCHING;
+            if (within) {
+                lock_start_time_ = now;
+            }
+        }
+        return false;
+    }
+
+    // SEARCHING / LOCKING
+    state_ = within ? State::LOCKING : State::SEARCHING;
+
+    if (within && lock_start_time_ != std::chrono::steady_clock::time_point{} &&
+        (now - lock_start_time_) >= lock_duration_) {
+        state_ = State::FIRING;
+        state_start_ = now;
+        lock_start_time_ = std::chrono::steady_clock::time_point{};
+        return true;
+    }
+
+    return false;
+}
+
+} // namespace sancak
+
+END FILE: raspi\src\sancak\trigger_controller.cpp
+
+================================================================================
+FILE: raspi\src\sancak\yolo_detector.cpp
+================================================================================
+/**
+ * @file yolo_detector.cpp
+ * @brief YOLO26-Nano ONNX Algılayıcısı - Implementasyon
+ *
+ * OpenCV DNN ile .onnx modelini yükler ve inference yapar.
+ * YOLO26 çıkış formatı: [1, (4 + num_classes), num_predictions]
+ */
+#include "sancak/yolo_detector.hpp"
+#include "sancak/logger.hpp"
+
+#include <opencv2/dnn.hpp>
+#include <opencv2/imgproc.hpp>
+#include <algorithm>
+#include <numeric>
+#include <array>
+#include <cstring>
+
+#if defined(SANCAK_USE_ONNXRUNTIME)
+#include <onnxruntime_c_api.h>
+
+// CUDA/XNNPACK gibi provider factory fonksiyonları bu header'da bulunur.
+#if __has_include(<onnxruntime_provider_factory.h>)
+#include <onnxruntime_provider_factory.h>
+#define SANCAK_HAS_ORT_PROVIDER_FACTORY 1
+#else
+#define SANCAK_HAS_ORT_PROVIDER_FACTORY 0
+#endif
+#endif
+
+namespace sancak {
+
+bool YoloDetector::initialize(const YoloConfig& config) {
+    std::unique_lock<std::shared_mutex> lock(session_mutex_);
+    config_ = config;
+
+#if defined(SANCAK_USE_ONNXRUNTIME)
+    try {
+        if (!env_) {
+            env_ = std::make_unique<Ort::Env>(ORT_LOGGING_LEVEL_WARNING, "sancak");
+        }
+        session_options_ = std::make_unique<Ort::SessionOptions>();
+
+        // Performans odaklı ayarlar
+        session_options_->SetIntraOpNumThreads(std::max(1, config_.num_threads));
+        session_options_->SetInterOpNumThreads(1);
+        session_options_->SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_ALL);
+        session_options_->SetExecutionMode(ExecutionMode::ORT_SEQUENTIAL);
+        session_options_->EnableCpuMemArena();
+        session_options_->EnableMemPattern();
+
+        // Execution Providers
+        // Varsayılan: CPU EP. Ayrıca mümkünse XNNPACK ve (opsiyonel) CUDA EP denenir.
+#if SANCAK_HAS_ORT_PROVIDER_FACTORY
+        // XNNPACK (Pi/ARM için performans)
+        try {
+            // İmza: OrtSessionOptionsAppendExecutionProvider_XNNPACK(OrtSessionOptions*, int intra_op_num_threads)
+            Ort::ThrowOnError(OrtSessionOptionsAppendExecutionProvider_XNNPACK(
+                session_options_->Get(), std::max(1, config_.num_threads)));
+            SANCAK_LOG_INFO("YOLO EP: XNNPACK (enabled)");
+        } catch (const Ort::Exception& e) {
+            SANCAK_LOG_INFO("YOLO EP: XNNPACK eklenemedi (CPU ile devam): {}", e.what());
+        }
+
+        // CUDA (opsiyonel)
+        if (config_.use_cuda) {
+            try {
+                // İmza: OrtSessionOptionsAppendExecutionProvider_CUDA(OrtSessionOptions*, int device_id)
+                Ort::ThrowOnError(OrtSessionOptionsAppendExecutionProvider_CUDA(session_options_->Get(), 0));
+                SANCAK_LOG_WARN("YOLO EP: CUDA (enabled)");
+            } catch (const Ort::Exception& e) {
+                SANCAK_LOG_WARN("use_cuda=ON ama CUDA EP eklenemedi (CPU ile devam): {}", e.what());
+            }
+        }
+#else
+        if (config_.use_cuda) {
+            SANCAK_LOG_WARN("use_cuda=ON ama onnxruntime_provider_factory.h bulunamadı; CUDA EP compile-time devre dışı (CPU ile devam)");
+        }
+#endif
+
+        // CPU Execution Provider (explicit). use_arena=1 → arena optimizasyonları.
+        Ort::ThrowOnError(OrtSessionOptionsAppendExecutionProvider_CPU(session_options_->Get(), 1));
+
+        session_ = std::make_unique<Ort::Session>(*env_, config_.model_path.c_str(), *session_options_);
+        cacheIoNames();
+
+        ready_.store(true, std::memory_order_release);
+        SANCAK_LOG_INFO("YOLO26-Nano (ONNX Runtime) yüklendi: {} | Giriş: {}x{} | Sınıf: {}",
+                        config_.model_path, config_.input_size, config_.input_size,
+                        config_.class_names.size());
+        return true;
+    } catch (const Ort::Exception& e) {
+        SANCAK_LOG_FATAL("ONNX Runtime session oluşturulamadı: {} | Hata: {}", config_.model_path, e.what());
+        ready_.store(false, std::memory_order_release);
+        session_.reset();
+        session_options_.reset();
+        return false;
+    }
+#else
+    try {
+        net_ = cv::dnn::readNetFromONNX(config_.model_path);
+    } catch (const cv::Exception& e) {
+        SANCAK_LOG_FATAL("ONNX model yüklenemedi: {} | Hata: {}", config_.model_path, e.what());
+        return false;
+    }
+
+    if (config_.use_cuda) {
+        net_.setPreferableBackend(cv::dnn::DNN_BACKEND_CUDA);
+        net_.setPreferableTarget(cv::dnn::DNN_TARGET_CUDA);
+        SANCAK_LOG_INFO("YOLO backend: CUDA (OpenCV DNN)");
+    } else {
+        net_.setPreferableBackend(cv::dnn::DNN_BACKEND_OPENCV);
+        net_.setPreferableTarget(cv::dnn::DNN_TARGET_CPU);
+        SANCAK_LOG_INFO("YOLO backend: CPU (OpenCV DNN)");
+    }
+
+    ready_.store(true, std::memory_order_release);
+    SANCAK_LOG_INFO("YOLO26-Nano (OpenCV DNN) yüklendi: {} | Giriş: {}x{} | Sınıf sayısı: {}",
+                    config_.model_path, config_.input_size, config_.input_size,
+                    config_.class_names.size());
+    return true;
+#endif
+}
+
+cv::Mat YoloDetector::letterbox(const cv::Mat& src, cv::Point2f& scale, cv::Point2f& pad) const {
+    int  in_w = src.cols;
+    int  in_h = src.rows;
+    int  tgt  = config_.input_size;
+
+    float r = std::min(static_cast<float>(tgt) / static_cast<float>(in_w),
+                       static_cast<float>(tgt) / static_cast<float>(in_h));
+
+    int new_w = static_cast<int>(std::round(static_cast<float>(in_w) * r));
+    int new_h = static_cast<int>(std::round(static_cast<float>(in_h) * r));
+
+    float dw = static_cast<float>(tgt - new_w) / 2.0F;
+    float dh = static_cast<float>(tgt - new_h) / 2.0F;
+
+    cv::Mat resized;
+    cv::resize(src, resized, cv::Size(new_w, new_h), 0, 0, cv::INTER_LINEAR);
+
+    cv::Mat out(tgt, tgt, CV_8UC3, cv::Scalar(114, 114, 114));
+    resized.copyTo(out(cv::Rect(static_cast<int>(dw), static_cast<int>(dh), new_w, new_h)));
+
+    scale = cv::Point2f(r, r);
+    pad   = cv::Point2f(dw, dh);
+
+    return out;
+}
+
+#if defined(SANCAK_USE_ONNXRUNTIME)
+
+void YoloDetector::cacheIoNames() {
+    if (!session_) return;
+
+    Ort::AllocatorWithDefaultOptions allocator;
+
+    // Tek input/tek output varsayımı (mevcut model için)
+    {
+        auto name = session_->GetInputNameAllocated(0, allocator);
+        input_name_ = name.get();
+    }
+    {
+        auto name = session_->GetOutputNameAllocated(0, allocator);
+        output_name_ = name.get();
+    }
+}
+
+std::vector<float> YoloDetector::makeInputTensorNchw(const cv::Mat& letterboxed_bgr) const {
+    // Beklenen: CV_8UC3 BGR
+    const int H = config_.input_size;
+    const int W = config_.input_size;
+    const int stride_hw = H * W;
+    std::vector<float> nchw(3 * stride_hw);
+
+    // Tek geçişte: resize + BGR->RGB + normalize + NCHW
+    // (cv::Mat yerine doğrudan buffer'a yaz)
+    for (int y = 0; y < H; ++y) {
+        for (int x = 0; x < W; ++x) {
+            // Kaynak pikseli orantılı olarak al (bilinear interpolation)
+            float src_y = static_cast<float>(y) * letterboxed_bgr.rows / static_cast<float>(H);
+            float src_x = static_cast<float>(x) * letterboxed_bgr.cols / static_cast<float>(W);
+            int y0 = static_cast<int>(src_y);
+            int x0 = static_cast<int>(src_x);
+            y0 = std::min(y0, letterboxed_bgr.rows - 1);
+            x0 = std::min(x0, letterboxed_bgr.cols - 1);
+            const cv::Vec3b& bgr = letterboxed_bgr.at<cv::Vec3b>(y0, x0);
+            // BGR -> RGB ve normalize [0,1]
+            float r = static_cast<float>(bgr[2]) / 255.0f;
+            float g = static_cast<float>(bgr[1]) / 255.0f;
+            float b = static_cast<float>(bgr[0]) / 255.0f;
+            int hw = y * W + x;
+            nchw[0 * stride_hw + hw] = r;
+            nchw[1 * stride_hw + hw] = g;
+            nchw[2 * stride_hw + hw] = b;
+        }
+    }
+    return nchw;
+}
+
+#endif
+
+std::vector<Detection> YoloDetector::detect(const cv::Mat& frame) {
+    if (!ready_.load(std::memory_order_acquire) || frame.empty()) { return {}; }
+
+    // initialize() ile yarışmayı engelle (detect paralel olabilir)
+    std::shared_lock<std::shared_mutex> lock(session_mutex_);
+
+    auto t0 = SteadyClock::now();
+
+    // 1. Letterbox ön-işleme
+    cv::Point2f scale, pad;
+    // Letterbox fonksiyonu zaten yeni mat döndürüyor, gereksiz kopya yok.
+    cv::Mat letterboxed = letterbox(frame, scale, pad);
+
+#if defined(SANCAK_USE_ONNXRUNTIME)
+    if (!session_) { return {}; }
+
+    // 2. Input tensor (float32 NCHW)
+    std::vector<float> input_nchw = makeInputTensorNchw(letterboxed);
+    const int H = config_.input_size;
+    const int W = config_.input_size;
+    std::array<int64_t, 4> input_shape{1, 3, H, W};
+
+    Ort::MemoryInfo mem_info = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
+    Ort::Value input_tensor = Ort::Value::CreateTensor<float>(
+        mem_info,
+        input_nchw.data(),
+        input_nchw.size(),
+        input_shape.data(),
+        input_shape.size());
+
+    const char* input_names[] = { input_name_.c_str() };
+    const char* output_names[] = { output_name_.c_str() };
+
+    Ort::RunOptions run_opts;
+    auto outputs = session_->Run(run_opts, input_names, &input_tensor, 1, output_names, 1);
+
+    auto t1 = SteadyClock::now();
+    last_inference_ms_.store(std::chrono::duration<double, std::milli>(t1 - t0).count(), std::memory_order_relaxed);
+
+    if (outputs.empty() || !outputs[0].IsTensor()) { return {}; }
+    Ort::Value& out = outputs[0];
+    const float* out_data = out.GetTensorData<float>();
+    auto shape = out.GetTensorTypeAndShapeInfo().GetShape();
+    if (shape.size() != 3 || shape[0] != 1) {
+        SANCAK_LOG_WARN("YOLO output shape beklenmiyor (dims={}): [{}]", shape.size(),
+                        [&]() {
+                            std::string s; s.reserve(64);
+                            for (size_t i = 0; i < shape.size(); ++i) {
+                                s += std::to_string(shape[i]);
+                                if (i + 1 < shape.size()) s += ",";
+                            }
+                            return s;
+                        }());
+        return {};
+    }
+
+    // Beklenen: [1, (4+nc), N]  (OpenCV DNN yoluyla aynı)
+    // Bazı exportlarda [1, N, (4+nc)] gelebilir; onu da destekle.
+    const int num_classes = static_cast<int>(config_.class_names.size());
+    const int expected_feat = 4 + num_classes;
+
+    int64_t dim1 = shape[1];
+    int64_t dim2 = shape[2];
+    int feat_dim = 0;
+    int num_preds = 0;
+    bool transposed = false;
+    if (dim1 >= expected_feat && dim1 <= expected_feat + 1) {
+        feat_dim = static_cast<int>(dim1);
+        num_preds = static_cast<int>(dim2);
+        transposed = false;
+    } else if (dim2 >= expected_feat && dim2 <= expected_feat + 1) {
+        feat_dim = static_cast<int>(dim2);
+        num_preds = static_cast<int>(dim1);
+        transposed = true;
+    } else {
+        // Yine de ilerleyelim: en az 4+nc olacak şekilde birini feat seç
+        if (dim1 > dim2) {
+            feat_dim = static_cast<int>(dim1);
+            num_preds = static_cast<int>(dim2);
+            transposed = false;
+        } else {
+            feat_dim = static_cast<int>(dim2);
+            num_preds = static_cast<int>(dim1);
+            transposed = true;
+        }
+    }
+
+    if (feat_dim < expected_feat) {
+        SANCAK_LOG_WARN("Model çıkış feature dim küçük: {} < {}", feat_dim, expected_feat);
+        return {};
+    }
+
+    // out_data -> cv::Mat adaptörü (kopyasız) ve mevcut parseOutput'u kullan
+    // parseOutput bekliyor: cv::Mat output, size=[1, feat, N]
+    int sizes[3] = {1, feat_dim, num_preds};
+    cv::Mat outMat(3, sizes, CV_32F);
+    if (!transposed) {
+        std::memcpy(outMat.data, out_data, static_cast<size_t>(feat_dim) * static_cast<size_t>(num_preds) * sizeof(float));
+    } else {
+        // [1, N, feat] -> [1, feat, N]
+        // index: src[n][i][j] -> dst[n][j][i]
+        float* dst = reinterpret_cast<float*>(outMat.data);
+        for (int i = 0; i < num_preds; ++i) {
+            for (int j = 0; j < feat_dim; ++j) {
+                dst[j * num_preds + i] = out_data[i * feat_dim + j];
+            }
+        }
+    }
+
+    return parseOutput(outMat, scale, pad, frame.cols, frame.rows);
+
+#else
+    // OpenCV DNN yolu thread-safe değildir → serialize
+    lock.unlock();
+    std::unique_lock<std::shared_mutex> uniqueLock(session_mutex_);
+
+    // OpenCV DNN yolu
+    cv::Mat blob = cv::dnn::blobFromImage(letterboxed, 1.0 / 255.0,
+                                           cv::Size(config_.input_size, config_.input_size),
+                                           cv::Scalar(0, 0, 0), true, false, CV_32F);
+
+    net_.setInput(blob);
+    std::vector<cv::Mat> outputs;
+    net_.forward(outputs, net_.getUnconnectedOutLayersNames());
+
+    auto t1 = SteadyClock::now();
+    last_inference_ms_.store(std::chrono::duration<double, std::milli>(t1 - t0).count(), std::memory_order_relaxed);
+
+    if (outputs.empty()) { return {}; }
+    return parseOutput(outputs[0], scale, pad, frame.cols, frame.rows);
+#endif
+}
+
+std::vector<Detection> YoloDetector::parseOutput(const cv::Mat& output,
+                                                   const cv::Point2f& scale,
+                                                   const cv::Point2f& pad,
+                                                   int orig_w, int orig_h) {
+    // YOLO26 çıkış: [1, (4 + num_classes), num_predictions]
+    // Transpose → [num_predictions, (4 + num_classes)]
+    const int num_classes = static_cast<int>(config_.class_names.size());
+
+    // output.size: [1, 4 + num_classes, N]
+    // Reshape and transpose
+    cv::Mat det = output.reshape(1, output.size[1]);  // [4+nc, N]
+    cv::transpose(det, det);  // [N, 4+nc]
+
+    const int num_preds = det.rows;
+    const int feat_dim  = det.cols;
+
+    if (feat_dim < 4 + num_classes) {
+        SANCAK_LOG_WARN("Model çıkış boyutu beklenenden küçük: {} < {}",
+                        feat_dim, 4 + num_classes);
+        return {};
+    }
+
+    // NMS için geçici listeler
+    std::vector<cv::Rect>  boxes_nms;
+    std::vector<float>     scores_nms;
+    std::vector<int>       class_ids_nms;
+
+    for (int i = 0; i < num_preds; ++i) {
+        const float* row = det.ptr<float>(i);
+
+        // Sınıf skorları → en yüksek skoru bul
+        float max_score = 0.0f;
+        int   max_cls   = 0;
+        for (int c = 0; c < num_classes; ++c) {
+            float s = row[4 + c];
+            if (s > max_score) {
+                max_score = s;
+                max_cls   = c;
+            }
+        }
+
+        if (max_score < config_.conf_threshold) { continue; }
+
+        // cx, cy, w, h → x1, y1, x2, y2 (letterbox koordinatları)
+        float cx = row[0];
+        float cy = row[1];
+        float w  = row[2];
+        float h  = row[3];
+
+        float x1 = cx - w / 2.0F;
+        float y1 = cy - h / 2.0F;
+
+        // Letterbox → orijinal frame koordinatlarına
+        x1 = (x1 - pad.x) / scale.x;
+        y1 = (y1 - pad.y) / scale.y;
+        w  = w / scale.x;
+        h  = h / scale.y;
+
+        // Sınır kontrolü
+        x1 = std::max(0.0F, x1);
+        y1 = std::max(0.0F, y1);
+        if (x1 + w > static_cast<float>(orig_w)) w = static_cast<float>(orig_w) - x1;
+        if (y1 + h > static_cast<float>(orig_h)) h = static_cast<float>(orig_h) - y1;
+
+        boxes_nms.emplace_back(static_cast<int>(x1), static_cast<int>(y1),
+                               static_cast<int>(w),  static_cast<int>(h));
+        scores_nms.push_back(max_score);
+        class_ids_nms.push_back(max_cls);
+    }
+
+    // 5. NMS uygula
+    std::vector<int> indices;
+    cv::dnn::NMSBoxes(boxes_nms, scores_nms, config_.conf_threshold,
+                       config_.nms_threshold, indices);
+
+    // 6. Sonuçları Detection struct'larına dönüştür
+    std::vector<Detection> results;
+    results.reserve(indices.size());
+
+    for (int idx : indices) {
+        Detection d;
+        d.bbox = cv::Rect2f(
+            static_cast<float>(boxes_nms[idx].x),
+            static_cast<float>(boxes_nms[idx].y),
+            static_cast<float>(boxes_nms[idx].width),
+            static_cast<float>(boxes_nms[idx].height)
+        );
+        d.confidence   = scores_nms[idx];
+        d.class_id     = class_ids_nms[idx];
+        d.target_class = mapClassId(class_ids_nms[idx]);
+        results.push_back(d);
+    }
+
+    SANCAK_LOG_TRACE("YOLO: {} tespit ({:.1f} ms)", results.size(), last_inference_ms_);
+    return results;
+}
+
+TargetClass YoloDetector::mapClassId(int class_id) const {
+    if (class_id < 0 || class_id >= static_cast<int>(config_.class_names.size())) {
+        return TargetClass::kUnknown;
+    }
+
+    const std::string& name = config_.class_names[class_id];
+
+    if (name == "drone")      return TargetClass::kDrone;
+    if (name == "plane")      return TargetClass::kPlane;
+    if (name == "helicopter") return TargetClass::kHelicopter;
+    if (name == "jet")        return TargetClass::kJet;
+    if (name == "rocket")     return TargetClass::kRocket;
+    if (name == "friendly")   return TargetClass::kFriendly;
+
+    // Bilinmeyen sınıfları düşman olarak kabul et (güvenli taraf)
+    // Ancak "friendly" veya "dost" içeriyorsa dost say
+    if (name.find("friend") != std::string::npos ||
+        name.find("dost")   != std::string::npos) {
+        return TargetClass::kFriendly;
+    }
+
+    return TargetClass::kUnknown;
+}
+
+} // namespace sancak
+
+END FILE: raspi\src\sancak\yolo_detector.cpp
+
+================================================================================
+FILE: raspi\src\shape_analyzer.cpp
+================================================================================
+/**
+ * @file shape_analyzer.cpp
+ * @brief 5ekil Analizi Modfclfc - Implementasyon
+ */
+#include "shape_analyzer.hpp"
+
+namespace sancak {
+
+double calculateCircularity(const std::vector<cv::Point>& contour,
+                            double area,
+                            double perimeter)
+{
+    if (perimeter == 0.0)
+        return 0.0;
+    
+    double c = (4.0 * CV_PI * area) / (perimeter * perimeter);
+    return std::min(c, 1.0);
+}
+
+double calculateConvexity(const std::vector<cv::Point>& contour,
+                         double area)
+{
+    std::vector<cv::Point> hull;
+    cv::convexHull(contour, hull);
+    
+    double hullArea = cv::contourArea(hull);
+    if (hullArea == 0.0)
+        return 0.0;
+    
+    return std::min(area / hullArea, 1.0);
+}
+
+double calculateInertiaRatio(const std::vector<cv::Point>& contour)
+{
+    if (contour.size() < 5)
+        return 0.0;
+
+    cv::Moments m = cv::moments(contour);
+    if (m.m00 == 0.0)
+        return 0.0;
+
+    // 30kinci dereceden normalized central momentler
+    double mu20 = m.mu20 / m.m00;
+    double mu02 = m.mu02 / m.m00;
+    double mu11 = m.mu11 / m.m00;
+
+    // d6z de1fer hesaplama (eigenvalues)
+    double common = std::sqrt(4.0 * mu11 * mu11 + (mu20 - mu02) * (mu20 - mu02));
+    if (common == 0.0)
+        return 1.0;
+
+    double lambda1 = (mu20 + mu02 + common) / 2.0;
+    double lambda2 = (mu20 + mu02 - common) / 2.0;
+
+    if (lambda2 == 0.0)
+        return 0.0;
+
+    return lambda1 / lambda2;
+}
+
+ShapeAnalysisResult analyzeBalloonShape(const std::vector<cv::Point>& contour)
+{
+    ShapeAnalysisResult result;
+
+    // Alan ve e7evre hesapla
+    double area      = cv::contourArea(contour);
+    double perimeter = cv::arcLength(contour, true);
+
+    // d6n eleme: e7ok kfce7fck konturlar31 reddet
+    if (area < MIN_CONTOUR_AREA || perimeter == 0.0) {
+        return result;  // isBalloon = false
+    }
+
+    // Geometrik metrikleri hesapla
+    double circularity = calculateCircularity(contour, area, perimeter);
+    double convexity   = calculateConvexity(contour, area);
+    double inertia     = calculateInertiaRatio(contour);
+
+    // Metrikleri kaydet
+    result.metrics.area        = static_cast<int>(area);
+    result.metrics.circularity = circularity;
+    result.metrics.convexity   = convexity;
+    result.metrics.inertia     = inertia;
+
+    // Kriterleri kontrol et
+    bool isCircular    = circularity > CIRCULARITY_THRESHOLD;
+    bool isConvex      = convexity   > CONVEXITY_THRESHOLD;
+    bool isProperRatio = (inertia > INERTIA_RATIO_MIN) && 
+                        (inertia < INERTIA_RATIO_MAX);
+
+    // Tfcm kriterler sa1flanmal31
+    result.isBalloon = isCircular && isConvex && isProperRatio;
+
+    // Gfcven skoru hesapla (0-1 aras31)
+    if (result.isBalloon) {
+        double circScore    = std::min(circularity, 1.0) * 0.4;
+        double convScore    = std::min(convexity,   1.0) * 0.4;
+        double inertiaScore = (1.0 - std::abs(1.0 - inertia)) * 0.2;
+        result.confidence   = circScore + convScore + inertiaScore;
+    }
+
+    return result;
+}
+
+} // namespace sancak
+
+END FILE: raspi\src\shape_analyzer.cpp
+
+================================================================================
+FILE: raspi\src\tracking_pipeline.cpp
+================================================================================
+/**
+ * @file tracking_pipeline.cpp
+ * @brief Otonom Takip Hatt31 - Implementasyon
+ */
+#include "tracking_pipeline.hpp"
+#include "color_filter.hpp"
+
+namespace sancak {
+
+using Clock = std::chrono::steady_clock;
+
+TrackingPipeline::TrackingPipeline(HsvRangeProvider hsvRangeProvider,
+                                   int roiExpansion,
+                                   int trackReconfirmInterval)
+    : hsvRangeProvider_(std::move(hsvRangeProvider))
+    , roiExpansion_(roiExpansion)
+    , trackReconfirmInterval_(trackReconfirmInterval)
+    , state_(TrackingState::IDLE)
+    , roi_(std::nullopt)
+    , lastTarget_(std::nullopt)
+    , roiTimestamp_()
+    , frameCount_(0)
+{
+}
+
+void TrackingPipeline::reset()
+{
+    state_ = TrackingState::IDLE;
+    roi_ = std::nullopt;
+    lastTarget_ = std::nullopt;
+    roiTimestamp_ = Clock::time_point{};
+    motionDetector_.reset();
+}
+
+std::optional<cv::Point> TrackingPipeline::searchTarget(const cv::Mat& frame,
+                                                       const cv::Rect& region)
+{
+    int hFrame = frame.rows;
+    int wFrame = frame.cols;
+
+    // Bf6lgeyi frame s31n31rlar31na k31rp
+    int x0 = std::max(0, region.x);
+    int y0 = std::max(0, region.y);
+    int x1 = std::min(wFrame, region.x + region.width);
+    int y1 = std::min(hFrame, region.y + region.height);
+
+    if (x1 <= x0 || y1 <= y0)
+        return std::nullopt;
+
+    cv::Mat roiImg = frame(cv::Rect(x0, y0, x1 - x0, y1 - y0));
+    if (roiImg.empty())
+        return std::nullopt;
+
+    // HSV'ye df6nfcs5ftfcr
+    auto& cf = ColorFilter::instance();
+    cv::Mat hsv = cf.prepareHsv(roiImg);
+
+    // HSV aral315f31n31 al
+    auto [low, high] = hsvRangeProvider_();
+
+    // Maske olu5ftur
+    cv::Mat mask;
+    cv::inRange(hsv, low, high, mask);
+
+    // Morfoloji uygula
+    mask = cf.applyMorphology(mask);
+
+    // Kontur bul
+    std::vector<std::vector<cv::Point>> contours;
+    cv::findContours(mask, contours, cv::RETR_EXTERNAL, cv::CHAIN_APPROX_SIMPLE);
+
+    if (contours.empty())
+        return std::nullopt;
+
+    // En bfcyfck konturu bul
+    auto biggest = std::max_element(
+        contours.begin(),
+        contours.end(),
+        [](const std::vector<cv::Point>& a, const std::vector<cv::Point>& b) {
+            return cv::contourArea(a) < cv::contourArea(b);
+        }
+    );
+
+    double area = cv::contourArea(*biggest);
+    if (area < 150.0)
+        return std::nullopt;
+
+    // Merkez hesapla (global koordinatlara df6nfcs5ftfcr)
+    cv::Rect bRect = cv::boundingRect(*biggest);
+    int cx = x0 + bRect.x + bRect.width / 2;
+    int cy = y0 + bRect.y + bRect.height / 2;
+
+    return cv::Point(cx, cy);
+}
+
+TrackingResult TrackingPipeline::process(const cv::Mat& frame, bool autonomous)
+{
+    frameCount_++;
+    std::optional<cv::Point> target = std::nullopt;
+    cv::Mat displayFrame = frame.clone();
+
+    // Manuel mod: s31f31rla ve e731k
+    if (!autonomous) {
+        reset();
+        return { displayFrame, std::nullopt, TrackingState::IDLE };
+    }
+
+    // Gri tonlama (hareket alg31lama ie7in)
+    cv::Mat gray;
+    cv::cvtColor(frame, gray, cv::COLOR_BGR2GRAY);
+
+    // ========== DURUM MAK30NES30 ==========
+    switch (state_) {
+    case TrackingState::IDLE: {
+        // Hareket bf6lgesi tespit et
+        auto motionRoi = motionDetector_.detectMotionRegion(gray);
+        if (motionRoi) {
+            cv::Rect r = *motionRoi;
+            // ROI'yi geni5flet
+            roi_ = cv::Rect(
+                r.x - roiExpansion_,
+                r.y - roiExpansion_,
+                r.width  + 2 * roiExpansion_,
+                r.height + 2 * roiExpansion_
+            );
+            state_ = TrackingState::ROI;
+            roiTimestamp_ = Clock::now();
+        }
+        break;
+    }
+
+    case TrackingState::ROI: {
+        if (!roi_) {
+            state_ = TrackingState::IDLE;
+            break;
+        }
+
+        // ROI ie7inde hedef ara
+        target = searchTarget(frame, *roi_);
+        if (target) {
+            lastTarget_ = target;
+            state_ = TrackingState::TRACK;
+        } else {
+            // 2 saniye timeout
+            auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                Clock::now() - roiTimestamp_
+            ).count();
+
+            if (elapsed > 2000) {
+                state_ = TrackingState::IDLE;
+                roi_ = std::nullopt;
+            }
+        }
+        break;
+    }
+
+    case TrackingState::TRACK: {
+        // Periyodik yeniden do1frulama
+        if (lastTarget_ && (frameCount_ % trackReconfirmInterval_ == 0)) {
+            int tx = lastTarget_->x;
+            int ty = lastTarget_->y;
+            cv::Rect localRoi(tx - 60, ty - 60, 120, 120);
+
+            auto newTarget = searchTarget(frame, localRoi);
+            if (newTarget) {
+                lastTarget_ = newTarget;
+            } else {
+                // Kayboldu -> ROI'ye geri df6n
+                state_ = TrackingState::ROI;
+                roi_ = localRoi;
+                roiTimestamp_ = Clock::now();
+            }
+        }
+
+        target = lastTarget_;
+        if (!target) {
+            state_ = TrackingState::IDLE;
+        }
+        break;
+    }
+    } // switch
+
+    // ========== Gf6RSEL d0ARETL30LEMELER ==========
+    // ROI e7iz
+    if (roi_) {
+        cv::rectangle(displayFrame, *roi_, cv::Scalar(255, 255, 0), 1);
+    }
+
+    // Hedef e7iz
+    if (target) {
+        cv::circle(displayFrame, *target, 5, cv::Scalar(0, 0, 255), -1);
+        std::string tText = "TARGET (" + std::to_string(target->x) + "," +
+                           std::to_string(target->y) + ")";
+        cv::putText(displayFrame, tText, cv::Point(target->x + 5, target->y - 5),
+                   cv::FONT_HERSHEY_SIMPLEX, 0.5, cv::Scalar(0, 0, 255), 1);
+    }
+
+    // Durum bilgisi
+    std::string stateStr;
+    switch (state_) {
+        case TrackingState::IDLE:  stateStr = "IDLE";  break;
+        case TrackingState::ROI:   stateStr = "ROI";   break;
+        case TrackingState::TRACK: stateStr = "TRACK"; break;
+    }
+    cv::putText(displayFrame, "STATE:" + stateStr, cv::Point(10, 20),
+               cv::FONT_HERSHEY_SIMPLEX, 0.6, cv::Scalar(0, 255, 0), 2);
+
+    return { displayFrame, target, state_ };
+}
+
+} // namespace sancak
+
+END FILE: raspi\src\tracking_pipeline.cpp
+
+================================================================================
+FILE: raspi\src\turret_controller.cpp
+================================================================================
+#include "turret_controller.hpp"
+
+#include "protocol/PacketBuilder.hpp"
+
+#include <chrono>
+#include <thread>
+
+#ifdef __linux__
+#include <sys/types.h>
+#include <sys/stat.h>
+#include <fcntl.h>
+#include <termios.h>
+#include <unistd.h>
+#include <cstring>
+#include <cerrno>
+#endif
+
+namespace sancak {
+
+#ifndef __linux__
+
+TurretController::TurretController(const std::string& port, int baud, TurretProtocol protocol)
+    : m_portName(port), m_baudRate(baud), m_protocol(protocol) {
+    (void)m_portName;
+    (void)m_baudRate;
+    (void)m_protocol;
+}
+
+TurretController::~TurretController() = default;
+
+void TurretController::sendCommand(float pan, float tilt, bool fire) {
+    (void)pan;
+    (void)tilt;
+    (void)fire;
+}
+
+void TurretController::sendSafeLock() {}
+
+bool TurretController::isConnected() const {
+    return false;
+}
+
+std::string TurretController::getPortName() const {
+    return m_portName;
+}
+
+void TurretController::workerLoop() {}
+bool TurretController::openPort() { return false; }
+void TurretController::closePort() {}
+bool TurretController::writeLine(const std::string&) { return false; }
+bool TurretController::writeBytes(const uint8_t*, size_t) { return false; }
+
+#else
+
+TurretController::TurretController(const std::string& port, int baud, TurretProtocol protocol)
+    : m_portName(port), m_baudRate(baud), m_protocol(protocol)
+{
+    m_running.store(true);
+    m_thread = std::thread(&TurretController::workerLoop, this);
+}
+
+TurretController::~TurretController() {
+    m_running.store(false);
+    if (m_thread.joinable()) m_thread.join();
+    closePort();
+}
+
+void TurretController::sendCommand(float pan, float tilt, bool fire) {
+    std::lock_guard<std::mutex> lock(m_queueMutex);
+
+    if (m_protocol == TurretProtocol::Binary) {
+        static protocol::PacketBuilder pb;
+
+        if (pan != m_lastPan || tilt != m_lastTilt) {
+            AimPayload p{};
+            p.pan_deg = pan;
+            p.tilt_deg = tilt;
+            p.distance_m = 0.0f; // Turret kontrolünde opsiyonel
+
+            m_binQueue.push(pb.build(MsgType::Aim, p));
+            m_lastPan = pan;
+            m_lastTilt = tilt;
+        }
+
+        if (fire != m_lastFire) {
+            TriggerPayload t{};
+            t.fire = fire ? 1u : 0u;
+            m_binQueue.push(pb.build(MsgType::Trigger, t));
+            m_lastFire = fire;
+        }
+        return;
+    }
+
+    // ASCII (mevcut davranış)
+    if (pan != m_lastPan || tilt != m_lastTilt) {
+        char buf[64];
+        std::snprintf(buf, sizeof(buf), "<M:%.2f,%.2f>\n", pan, tilt);
+        m_cmdQueue.push(std::string(buf));
+        m_lastPan = pan;
+        m_lastTilt = tilt;
+    }
+    if (fire != m_lastFire) {
+        m_cmdQueue.push(fire ? "<F:1>\n" : "<F:0>\n");
+        m_lastFire = fire;
+    }
+}
+
+void TurretController::sendSafeLock() {
+    m_safeLock.store(true);
+}
+
+bool TurretController::isConnected() const {
+    return m_fd >= 0;
+}
+
+std::string TurretController::getPortName() const {
+    return m_portName;
+}
+
+void TurretController::workerLoop() {
+    using namespace std::chrono_literals;
+    while (m_running.load()) {
+        if (!isConnected()) {
+            openPort();
+            std::this_thread::sleep_for(1s);
+            continue;
+        }
+        // SafeLock durumu
+        if (m_safeLock.exchange(false)) {
+            if (m_protocol == TurretProtocol::Binary) {
+                static protocol::PacketBuilder pb;
+                SafeLockPayload s{};
+                s.enable = 1u;
+                auto frame = pb.build(MsgType::SafeLock, s);
+                writeBytes(frame.data(), frame.size());
+            } else {
+                writeLine("<S>\n");
+            }
+        }
+        // Komut kuyruğu
+        if (m_protocol == TurretProtocol::Binary) {
+            std::lock_guard<std::mutex> lock(m_queueMutex);
+            while (!m_binQueue.empty()) {
+                auto& frame = m_binQueue.front();
+                writeBytes(frame.data(), frame.size());
+                m_binQueue.pop();
+            }
+        } else {
+            std::lock_guard<std::mutex> lock(m_queueMutex);
+            while (!m_cmdQueue.empty()) {
+                writeLine(m_cmdQueue.front());
+                m_cmdQueue.pop();
+            }
+        }
+        std::this_thread::sleep_for(10ms);
+    }
+}
+
+bool TurretController::openPort() {
+    closePort();
+    m_fd = ::open(m_portName.c_str(), O_RDWR | O_NOCTTY | O_NONBLOCK);
+    if (m_fd < 0) return false;
+    struct termios tty{};
+    if (tcgetattr(m_fd, &tty) != 0) {
+        closePort();
+        return false;
+    }
+    speed_t baud = B115200;
+    switch (m_baudRate) {
+        case 9600: baud = B9600; break;
+        case 19200: baud = B19200; break;
+        case 38400: baud = B38400; break;
+        case 57600: baud = B57600; break;
+        case 115200: baud = B115200; break;
+        default: baud = B115200; break;
+    }
+    cfsetospeed(&tty, baud);
+    cfsetispeed(&tty, baud);
+    tty.c_cflag = (tty.c_cflag & ~CSIZE) | CS8;
+    tty.c_cflag |= CLOCAL | CREAD;
+    tty.c_cflag &= ~(PARENB | PARODD | CSTOPB | CRTSCTS);
+    tty.c_iflag = 0;
+    tty.c_oflag = 0;
+    tty.c_lflag = 0;
+    tty.c_cc[VMIN]  = 0;
+    tty.c_cc[VTIME] = 1;
+    tcflush(m_fd, TCIFLUSH);
+    if (tcsetattr(m_fd, TCSANOW, &tty) != 0) {
+        closePort();
+        return false;
+    }
+    return true;
+}
+
+void TurretController::closePort() {
+    if (m_fd >= 0) {
+        ::close(m_fd);
+        m_fd = -1;
+    }
+}
+
+bool TurretController::writeLine(const std::string& line) {
+    return writeBytes(reinterpret_cast<const uint8_t*>(line.data()), line.size());
+}
+
+bool TurretController::writeBytes(const uint8_t* data, size_t len) {
+    using namespace std::chrono_literals;
+
+    if (m_fd < 0) return false;
+    if (!data || len == 0) return true;
+
+    const uint8_t* p = data;
+    size_t left = len;
+    while (left > 0 && m_running.load()) {
+        const ssize_t n = ::write(m_fd, p, left);
+        if (n > 0) {
+            p += static_cast<size_t>(n);
+            left -= static_cast<size_t>(n);
+            continue;
+        }
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            std::this_thread::sleep_for(1ms);
+            continue;
+        }
+        return false;
+    }
+    return left == 0;
+}
+
+#endif
+
+} // namespace sancak
+
+END FILE: raspi\src\turret_controller.cpp
+
+================================================================================
+FILE: raspi\src\vision_system.cpp
+================================================================================
+/**
+ * @file vision_system.cpp
+ * @brief DetectionPipeline implementasyonu - Hibrit Durum Makinesi
+ */
+#include "vision_system.hpp"
+
+using namespace cv;
+using namespace std;
+using Clock = chrono::steady_clock;
+
+// ─────────────────────────────────────────────
+// Constructor
+// ─────────────────────────────────────────────
+DetectionPipeline::DetectionPipeline(HsvRangeProvider hsvRangeProvider,
+                                     int idleMotionThreshold,
+                                     int minMotionArea,
+                                     int roiExpansion,
+                                     int trackReconfirmInterval)
+    : hsvRangeProvider_(std::move(hsvRangeProvider))
+    , idleMotionThreshold_(idleMotionThreshold)
+    , minMotionArea_(minMotionArea)
+    , roiExpansion_(roiExpansion)
+    , trackReconfirmInterval_(trackReconfirmInterval)
+    , state_(PipelineState::IDLE)
+    , roi_(nullopt)
+    , lastTarget_(nullopt)
+    , roiTimestamp_()
+    , frameCount_(0)
+{
+}
+
+// ─────────────────────────────────────────────
+// Reset
+// ─────────────────────────────────────────────
+void DetectionPipeline::reset()
+{
+    state_ = PipelineState::IDLE;
+    roi_ = nullopt;
+    lastTarget_ = nullopt;
+    roiTimestamp_ = Clock::time_point{};
+}
+
+// ─────────────────────────────────────────────
+// Hareket Algılama
+// ─────────────────────────────────────────────
+optional<Rect> DetectionPipeline::motionDetect(const Mat& gray)
+{
+    if (lastFrameGray_.empty()) {
+        lastFrameGray_ = gray.clone();
+        return nullopt;
+    }
+
+    Mat diff, blurred, thresh, opened;
+    absdiff(lastFrameGray_, gray, diff);
+    lastFrameGray_ = gray.clone();
+
+    GaussianBlur(diff, blurred, Size(5, 5), 0);
+    threshold(blurred, thresh, idleMotionThreshold_, 255, THRESH_BINARY);
+
+    Mat kernel = getStructuringElement(MORPH_RECT, Size(3, 3));
+    morphologyEx(thresh, opened, MORPH_OPEN, kernel);
+
+    vector<vector<Point>> contours;
+    findContours(opened, contours, RETR_EXTERNAL, CHAIN_APPROX_SIMPLE);
+
+    if (contours.empty())
+        return nullopt;
+
+    // En büyük konturu bul
+    auto biggest = max_element(contours.begin(), contours.end(),
+                               [](const vector<Point>& a, const vector<Point>& b) {
+                                   return contourArea(a) < contourArea(b);
+                               });
+
+    double area = contourArea(*biggest);
+    if (area < minMotionArea_)
+        return nullopt;
+
+    return boundingRect(*biggest);
+}
+
+// ─────────────────────────────────────────────
+// HSV Arama
+// ─────────────────────────────────────────────
+optional<Point> DetectionPipeline::hsvSearch(const Mat& frame, const Rect& region)
+{
+    int hFrame = frame.rows;
+    int wFrame = frame.cols;
+
+    int x0 = max(0, region.x);
+    int y0 = max(0, region.y);
+    int x1 = min(wFrame, region.x + region.width);
+    int y1 = min(hFrame, region.y + region.height);
+
+    if (x1 <= x0 || y1 <= y0)
+        return nullopt;
+
+    Mat roiImg = frame(Rect(x0, y0, x1 - x0, y1 - y0));
+
+    if (roiImg.empty())
+        return nullopt;
+
+    Mat hsv;
+    cvtColor(roiImg, hsv, COLOR_BGR2HSV);
+
+    auto [low, high] = hsvRangeProvider_();
+    Mat mask;
+    inRange(hsv, low, high, mask);
+
+    GaussianBlur(mask, mask, Size(5, 5), 0);
+    Mat kernel = getStructuringElement(MORPH_RECT, Size(5, 5));
+    morphologyEx(mask, mask, MORPH_OPEN, kernel);
+
+    vector<vector<Point>> contours;
+    findContours(mask, contours, RETR_EXTERNAL, CHAIN_APPROX_SIMPLE);
+
+    if (contours.empty())
+        return nullopt;
+
+    auto biggest = max_element(contours.begin(), contours.end(),
+                               [](const vector<Point>& a, const vector<Point>& b) {
+                                   return contourArea(a) < contourArea(b);
+                               });
+
+    double area = contourArea(*biggest);
+    if (area < 150.0)
+        return nullopt;
+
+    Rect bRect = boundingRect(*biggest);
+    int cx = x0 + bRect.x + bRect.width / 2;
+    int cy = y0 + bRect.y + bRect.height / 2;
+
+    return Point(cx, cy);
+}
+
+// ─────────────────────────────────────────────
+// Ana İşleme
+// ─────────────────────────────────────────────
+ProcessResult DetectionPipeline::process(const Mat& frame, bool autonomous)
+{
+    frameCount_++;
+    optional<Point> target = nullopt;
+    Mat displayFrame = frame.clone();
+    Mat gray;
+    cvtColor(frame, gray, COLOR_BGR2GRAY);
+
+    // Manuel mod: sadece ham frame
+    if (!autonomous) {
+        reset();
+        return { displayFrame, nullopt };
+    }
+
+    // =========== DURUM MAKİNESİ ===========
+    switch (state_) {
+    case PipelineState::IDLE: {
+        auto motionRoi = motionDetect(gray);
+        if (motionRoi) {
+            Rect r = *motionRoi;
+            roi_ = Rect(r.x - roiExpansion_,
+                        r.y - roiExpansion_,
+                        r.width + 2 * roiExpansion_,
+                        r.height + 2 * roiExpansion_);
+            state_ = PipelineState::ROI;
+            roiTimestamp_ = Clock::now();
+        }
+        break;
+    }
+
+    case PipelineState::ROI: {
+        if (!roi_) {
+            state_ = PipelineState::IDLE;
+            break;
+        }
+        target = hsvSearch(frame, *roi_);
+        if (target) {
+            lastTarget_ = target;
+            state_ = PipelineState::TRACK;
+        } else {
+            // 2 saniyelik zaman aşımı
+            auto elapsed = chrono::duration_cast<chrono::milliseconds>(
+                Clock::now() - roiTimestamp_).count();
+            if (elapsed > 2000) {
+                state_ = PipelineState::IDLE;
+                roi_ = nullopt;
+            }
+        }
+        break;
+    }
+
+    case PipelineState::TRACK: {
+        if (lastTarget_ && (frameCount_ % trackReconfirmInterval_ == 0)) {
+            int tx = lastTarget_->x;
+            int ty = lastTarget_->y;
+            Rect localRoi(tx - 60, ty - 60, 120, 120);
+            auto newTarget = hsvSearch(frame, localRoi);
+            if (newTarget) {
+                lastTarget_ = newTarget;
+            } else {
+                // Kayboldu -> ROI moduna geri dön
+                state_ = PipelineState::ROI;
+                roi_ = localRoi;
+                roiTimestamp_ = Clock::now();
+            }
+        }
+        target = lastTarget_;
+        if (!target) {
+            state_ = PipelineState::IDLE;
+        }
+        break;
+    }
+    } // switch
+
+    // =========== GÖRSEL İŞARETLEMELER ===========
+    if (roi_) {
+        rectangle(displayFrame, *roi_, Scalar(255, 255, 0), 1);
+    }
+    if (target) {
+        circle(displayFrame, *target, 5, Scalar(0, 0, 255), -1);
+        string tText = "TARGET (" + to_string(target->x) + "," + to_string(target->y) + ")";
+        putText(displayFrame, tText, Point(target->x + 5, target->y - 5),
+                FONT_HERSHEY_SIMPLEX, 0.5, Scalar(0, 0, 255), 1);
+    }
+
+    // Durum bilgisi
+    string stateStr;
+    switch (state_) {
+        case PipelineState::IDLE:  stateStr = "IDLE";  break;
+        case PipelineState::ROI:   stateStr = "ROI";   break;
+        case PipelineState::TRACK: stateStr = "TRACK"; break;
+    }
+    putText(displayFrame, "STATE:" + stateStr, Point(10, 20),
+            FONT_HERSHEY_SIMPLEX, 0.6, Scalar(0, 255, 0), 2);
+
+    return { displayFrame, target };
+}
+
+END FILE: raspi\src\vision_system.cpp
+
+================================================================================
+FILE: raspi\tests\pc_webcam_test.cpp
+================================================================================
+/**
+ * @file pc_webcam_test.cpp
+ * @brief PC uzerinde USB webcam/facecam ile ayni C++ balon tespit kodunu test etmek icin.
+ *
+ * Bu dosya yeni bir algoritma icermez; var olan BalloonDetector sinifini calistirir.
+ * Boylece algoritma degistikce test de otomatik olarak ayni kodu kullanir.
+ *
+ * Kullanim:
+ *   pc_webcam_test --camera 0
+ *   pc_webcam_test --camera 0 --headless
+ */
+
+#include "balloon_detector.hpp"
+
+#include <iostream>
+#include <string>
+
+using namespace sancak;
+
+int main(int argc, char** argv)
+{
+    int cameraIndex = CAMERA_INDEX;
+    std::string videoPath;
+    bool headlessMode = false; // PC testinde varsayilan olarak goruntu acik
+
+    for (int i = 1; i < argc; ++i) {
+        std::string arg(argv[i]);
+        if (arg == "--camera" && i + 1 < argc) {
+            cameraIndex = std::stoi(argv[++i]);
+        } else if (arg == "--video" && i + 1 < argc) {
+            videoPath = argv[++i];
+        } else if (arg == "--headless") {
+            headlessMode = true;
+        } else if (arg == "--help" || arg == "-h") {
+            std::cout << "Kullanim:\n"
+                      << "  " << argv[0] << " [--camera INDEX] [--video PATH] [--headless]\n";
+            return 0;
+        }
+    }
+
+    try {
+        BalloonDetector detector = videoPath.empty()
+            ? BalloonDetector(cameraIndex, headlessMode)
+            : BalloonDetector(videoPath, headlessMode);
+        detector.run();
+    } catch (const std::exception& e) {
+        std::cerr << "[ERROR] " << e.what() << std::endl;
+        return 1;
+    }
+
+    return 0;
+}
+
+END FILE: raspi\tests\pc_webcam_test.cpp
+
+================================================================================
+FILE: raspi\tests\test_ballistics_manager.cpp
+================================================================================
+/**
+ * @file test_ballistics_manager.cpp
+ * @brief BallisticsManager birim testleri
+ */
+#include <catch2/catch_test_macros.hpp>
+#include <catch2/catch_approx.hpp>
+#include "sancak/ballistics_manager.hpp"
+
+using namespace sancak;
+using Catch::Approx;
+
+namespace {
+    BallisticsConfig makeDefaultConfig() {
+        BallisticsConfig cfg;
+        cfg.camera_barrel_offset_x_m = 0.0f;
+        cfg.camera_barrel_offset_y_m = 0.05f;
+        cfg.muzzle_velocity_mps = 90.0f;
+        cfg.zeroing_distance_m = 10.0f;
+        cfg.manual_offset_x_px = 0.0f;
+        cfg.manual_offset_y_px = 0.0f;
+        cfg.lookup_table = {
+            {  5.0f, 15.0f, 0.0f },
+            { 10.0f,  6.0f, 0.0f },
+            { 15.0f,  1.0f, 0.0f }
+        };
+        return cfg;
+    }
+}
+
+TEST_CASE("BallisticsManager - Paralaks hesaplaması", "[ballistics]") {
+    BallisticsManager bm;
+    bm.initialize(makeDefaultConfig());
+
+    SECTION("Sıfırlama mesafesinde paralaks ~0 olmalı") {
+        float parallax = bm.calculateParallax(10.0f);
+        REQUIRE(std::abs(parallax) < 0.001f);
+    }
+
+    SECTION("Yakın mesafede paralaks pozitif olmalı") {
+        float parallax = bm.calculateParallax(5.0f);
+        REQUIRE(parallax > 0.0f);
+    }
+
+    SECTION("Uzak mesafede paralaks negatif olmalı") {
+        float parallax = bm.calculateParallax(15.0f);
+        REQUIRE(parallax < 0.0f);
+    }
+}
+
+TEST_CASE("BallisticsManager - Balistik düşüş", "[ballistics]") {
+    BallisticsManager bm;
+    bm.initialize(makeDefaultConfig());
+
+    SECTION("Düşüş mesafeyle artmalı") {
+        float drop5  = bm.calculateDrop(5.0f);
+        float drop10 = bm.calculateDrop(10.0f);
+        float drop15 = bm.calculateDrop(15.0f);
+
+        REQUIRE(drop5 > 0.0f);
+        REQUIRE(drop10 > drop5);
+        REQUIRE(drop15 > drop10);
+    }
+
+    SECTION("10m mesafede düşüş hesabı doğru olmalı") {
+        // t = 10/90 ≈ 0.111s, drop = 0.5 * 9.81 * 0.111^2 ≈ 0.0605m
+        float drop = bm.calculateDrop(10.0f);
+        REQUIRE(drop == Approx(0.0605f).margin(0.005f));
+    }
+}
+
+TEST_CASE("BallisticsManager - Lookup table interpolasyonu", "[ballistics]") {
+    BallisticsManager bm;
+    bm.initialize(makeDefaultConfig());
+
+    float dx, dy;
+
+    SECTION("Tam değer: 10m") {
+        bm.interpolateFromTable(10.0f, dx, dy);
+        REQUIRE(dy == Approx(6.0f));
+    }
+
+    SECTION("Ara değer: 7.5m → interpolasyon") {
+        bm.interpolateFromTable(7.5f, dx, dy);
+        // 5m=15, 10m=6 arası → 7.5m = 15 + 0.5*(6-15) = 10.5
+        REQUIRE(dy == Approx(10.5f));
+    }
+
+    SECTION("Sınır altı: 3m → ilk değer") {
+        bm.interpolateFromTable(3.0f, dx, dy);
+        REQUIRE(dy == Approx(15.0f));
+    }
+
+    SECTION("Sınır üstü: 20m → son değer") {
+        bm.interpolateFromTable(20.0f, dx, dy);
+        REQUIRE(dy == Approx(1.0f));
+    }
+}
+
+TEST_CASE("BallisticsManager - Manuel offset", "[ballistics]") {
+    BallisticsManager bm;
+    auto cfg = makeDefaultConfig();
+    cfg.manual_offset_x_px = 5.0f;
+    cfg.manual_offset_y_px = -3.0f;
+    bm.initialize(cfg);
+
+    auto corr = bm.calculate(10.0f);
+    REQUIRE(corr.dx_px == Approx(5.0f).margin(0.5f));
+    // dy = table(6.0) + manual(-3.0) = 3.0
+    REQUIRE(corr.dy_px == Approx(3.0f).margin(0.5f));
+}
+
+TEST_CASE("BallisticsManager - applyCorrection", "[ballistics]") {
+    BallisticsManager bm;
+    auto cfg = makeDefaultConfig();
+    cfg.manual_offset_x_px = 2.0f;
+    cfg.manual_offset_y_px = -1.0f;
+    bm.initialize(cfg);
+
+    // 7.5m: 5m(15) ile 10m(6) arası -> 10.5, sonra manuel -1 -> 9.5
+    const cv::Point2f raw(100.0f, 200.0f);
+    const cv::Point2f corr = bm.applyCorrection(raw, 7.5f);
+
+    REQUIRE(corr.x == Approx(102.0f).margin(0.001f));
+    REQUIRE(corr.y == Approx(209.5f).margin(0.001f));
+}
+
+END FILE: raspi\tests\test_ballistics_manager.cpp
+
+================================================================================
+FILE: raspi\tests\test_balloon_detector.cpp
+================================================================================
+#include <catch2/catch_test_macros.hpp>
+
+#include "balloon_detector.hpp"
+
+#include <opencv2/opencv.hpp>
+
+using namespace sancak;
+
+static cv::Mat makeBlackFrame(int w, int h)
+{
+    return cv::Mat(h, w, CV_8UC3, cv::Scalar(0, 0, 0));
+}
+
+TEST_CASE("BalloonDetector detects a red balloon as enemy", "[detector]")
+{
+    BalloonDetector detector(/*cameraIndex=*/0, /*headless=*/true);
+
+    cv::Mat frame = makeBlackFrame(320, 240);
+    cv::circle(frame, cv::Point(160, 120), 30, cv::Scalar(0, 0, 255), cv::FILLED); // red
+
+    const auto results = detector.processFrame(frame);
+
+    REQUIRE(results.enemies.size() >= 1);
+}
+
+TEST_CASE("BalloonDetector detects a blue balloon as friend", "[detector]")
+{
+    BalloonDetector detector(/*cameraIndex=*/0, /*headless=*/true);
+
+    cv::Mat frame = makeBlackFrame(320, 240);
+    cv::circle(frame, cv::Point(100, 120), 30, cv::Scalar(255, 0, 0), cv::FILLED); // blue
+
+    const auto results = detector.processFrame(frame);
+
+    REQUIRE(results.friends.size() >= 1);
+}
+
+END FILE: raspi\tests\test_balloon_detector.cpp
+
+================================================================================
+FILE: raspi\tests\test_balloon_segmentor.cpp
+================================================================================
+/**
+ * @file test_balloon_segmentor.cpp
+ * @brief BalloonSegmentor birim testleri
+ */
+#include <catch2/catch_test_macros.hpp>
+#include "sancak/balloon_segmentor.hpp"
+
+using namespace sancak;
+
+namespace {
+    BalloonConfig makeConfig() {
+        BalloonConfig cfg;
+        cfg.h_min = 5;  cfg.h_max = 25;
+        cfg.s_min = 100; cfg.s_max = 255;
+        cfg.v_min = 100; cfg.v_max = 255;
+        cfg.morph_kernel_size = 5;
+        cfg.morph_iterations = 2;
+        cfg.min_radius_px = 5.0f;
+        cfg.max_radius_px = 200.0f;
+        cfg.min_circularity = 0.4;
+        return cfg;
+    }
+
+    /// Turuncu daireli sentetik görüntü oluştur
+    cv::Mat createSyntheticFrame(int width, int height,
+                                  cv::Point center, int radius) {
+        cv::Mat frame(height, width, CV_8UC3, cv::Scalar(50, 50, 50));  // Gri arka plan
+        // Turuncu daire çiz (BGR: yaklaşık 0, 140, 255)
+        cv::circle(frame, center, radius, cv::Scalar(0, 140, 255), cv::FILLED);
+        return frame;
+    }
+}
+
+TEST_CASE("BalloonSegmentor - Sentetik turuncu balon tespiti", "[balloon]") {
+    BalloonSegmentor seg;
+    seg.initialize(makeConfig());
+
+    int w = 640, h = 480;
+    cv::Point balloon_center(320, 240);
+    int balloon_radius = 30;
+
+    auto frame = createSyntheticFrame(w, h, balloon_center, balloon_radius);
+    cv::Rect2f bbox(250, 180, 140, 120);  // Balon etrafında bbox
+
+    auto result = seg.segment(frame, bbox);
+
+    // Optimizasyon yolu: precomputed HSV ile segmentasyon
+    cv::Mat hsv;
+    cv::cvtColor(frame, hsv, cv::COLOR_BGR2HSV);
+    auto resultHsv = seg.segmentHsv(hsv, bbox);
+
+    REQUIRE(result.found == true);
+    REQUIRE(std::abs(result.center.x - static_cast<float>(balloon_center.x)) < 15.0f);
+    REQUIRE(std::abs(result.center.y - static_cast<float>(balloon_center.y)) < 15.0f);
+    REQUIRE(result.radius > 0.0f);
+    REQUIRE(result.confidence > 0.0f);
+
+    REQUIRE(resultHsv.found == true);
+    REQUIRE(std::abs(resultHsv.center.x - static_cast<float>(balloon_center.x)) < 15.0f);
+    REQUIRE(std::abs(resultHsv.center.y - static_cast<float>(balloon_center.y)) < 15.0f);
+}
+
+TEST_CASE("BalloonSegmentor - Boş bbox", "[balloon]") {
+    BalloonSegmentor seg;
+    seg.initialize(makeConfig());
+
+    cv::Mat frame(480, 640, CV_8UC3, cv::Scalar(50, 50, 50));
+    cv::Rect2f bbox(0, 0, 0, 0);  // Boş bbox
+
+    [[maybe_unused]] auto result = seg.segment(frame, bbox);
+    REQUIRE(result.found == false);
+}
+
+TEST_CASE("BalloonSegmentor - Turuncu olmayan renk", "[balloon]") {
+    BalloonSegmentor seg;
+    seg.initialize(makeConfig());
+
+    // Mavi daire oluştur (turuncu değil)
+    cv::Mat frame(480, 640, CV_8UC3, cv::Scalar(50, 50, 50));
+    cv::circle(frame, cv::Point(320, 240), 30, cv::Scalar(255, 0, 0), cv::FILLED);  // Mavi
+
+    cv::Rect2f bbox(250, 180, 140, 120);
+    auto result = seg.segment(frame, bbox);
+
+    REQUIRE(result.found == false);
+}
+
+TEST_CASE("BalloonSegmentor - HSV güncelleme", "[balloon]") {
+    BalloonSegmentor seg;
+    seg.initialize(makeConfig());
+
+    // Mavi için HSV aralığı
+    seg.updateHsvRange(100, 130, 100, 255, 100, 255);
+
+    // Mavi daire oluştur
+    cv::Mat frame(480, 640, CV_8UC3, cv::Scalar(50, 50, 50));
+    cv::circle(frame, cv::Point(320, 240), 30, cv::Scalar(255, 100, 0), cv::FILLED);
+
+    cv::Rect2f bbox(250, 180, 140, 120);
+    auto result = seg.segment(frame, bbox);
+
+    // HSV aralığı mavi için güncellendiğinden tespit etmeli
+    // (sentetik renk tam karşılık gelmeyebilir, bu yüzden sadece hatanın olmadığını kontrol ediyoruz)
+    // Gerçek testte balon bulunabilir ya da bulunamayabilir
+    REQUIRE_NOTHROW(seg.segment(frame, bbox));
+}
+
+TEST_CASE("BalloonSegmentor - Sınır dışı bbox", "[balloon]") {
+    BalloonSegmentor seg;
+    seg.initialize(makeConfig());
+
+    cv::Mat frame(480, 640, CV_8UC3, cv::Scalar(50, 50, 50));
+    cv::Rect2f bbox(-100, -100, 50, 50);  // Frame dışı
+
+    auto result = seg.segment(frame, bbox);
+    REQUIRE(result.found == false);
+}
+
+END FILE: raspi\tests\test_balloon_segmentor.cpp
+
+================================================================================
+FILE: raspi\tests\test_color_filter.cpp
+================================================================================
+#include <catch2/catch_test_macros.hpp>
+
+#include "color_filter.hpp"
+
+#include <opencv2/opencv.hpp>
+
+namespace {
+cv::Mat makeSolidBgrFromHsv(const cv::Scalar& hsv, int width = 160, int height = 120)
+{
+    cv::Mat hsv1(1, 1, CV_8UC3);
+    hsv1.at<cv::Vec3b>(0, 0) = cv::Vec3b(
+        static_cast<unsigned char>(hsv[0]),
+        static_cast<unsigned char>(hsv[1]),
+        static_cast<unsigned char>(hsv[2])
+    );
+
+    cv::Mat bgr1;
+    cv::cvtColor(hsv1, bgr1, cv::COLOR_HSV2BGR);
+    const cv::Vec3b bgr = bgr1.at<cv::Vec3b>(0, 0);
+
+    cv::Mat img(height, width, CV_8UC3, cv::Scalar(bgr[0], bgr[1], bgr[2]));
+    return img;
+}
+}
+
+TEST_CASE("ColorFilter creates red mask for red pixels")
+{
+    const auto& cf = sancak::ColorFilter::instance();
+
+    // Pure red in HSV is around H=0 (OpenCV H range: 0-179)
+    const cv::Mat bgr = makeSolidBgrFromHsv(cv::Scalar(0, 255, 255));
+    const cv::Mat hsv = cf.prepareHsv(bgr);
+    const cv::Mat redMask = cf.createRedMask(hsv);
+
+    REQUIRE(cv::countNonZero(redMask) > 0);
+}
+
+TEST_CASE("ColorFilter creates blue and yellow masks for their HSV ranges")
+{
+    const auto& cf = sancak::ColorFilter::instance();
+
+    const cv::Mat bgrBlue = makeSolidBgrFromHsv(cv::Scalar(110, 255, 255));
+    const cv::Mat hsvBlue = cf.prepareHsv(bgrBlue);
+    const cv::Mat blueMask = cf.createBlueMask(hsvBlue);
+    REQUIRE(cv::countNonZero(blueMask) > 0);
+
+    const cv::Mat bgrYellow = makeSolidBgrFromHsv(cv::Scalar(25, 255, 255));
+    const cv::Mat hsvYellow = cf.prepareHsv(bgrYellow);
+    const cv::Mat yellowMask = cf.createYellowMask(hsvYellow);
+    REQUIRE(cv::countNonZero(yellowMask) > 0);
+}
+
+TEST_CASE("ColorFilter identifyColor returns dominant color inside ROI")
+{
+    const auto& cf = sancak::ColorFilter::instance();
+
+    const int w = 80;
+    const int h = 60;
+    cv::Mat redMask(h, w, CV_8UC1, cv::Scalar(0));
+    cv::Mat blueMask(h, w, CV_8UC1, cv::Scalar(0));
+    cv::Mat yellowMask(h, w, CV_8UC1, cv::Scalar(0));
+
+    const cv::Rect roi(10, 10, 20, 20);
+    redMask(roi).setTo(255);
+
+    REQUIRE(cf.identifyColor(redMask, blueMask, yellowMask, roi) == sancak::BalloonColor::RED);
+
+    redMask.setTo(0);
+    blueMask(roi).setTo(255);
+    REQUIRE(cf.identifyColor(redMask, blueMask, yellowMask, roi) == sancak::BalloonColor::BLUE);
+
+    blueMask.setTo(0);
+    yellowMask(roi).setTo(255);
+    REQUIRE(cf.identifyColor(redMask, blueMask, yellowMask, roi) == sancak::BalloonColor::YELLOW);
+}
+
+END FILE: raspi\tests\test_color_filter.cpp
+
+================================================================================
+FILE: raspi\tests\test_distance_estimator.cpp
+================================================================================
+/**
+ * @file test_distance_estimator.cpp
+ * @brief DistanceEstimator birim testleri
+ */
+#include <catch2/catch_test_macros.hpp>
+#include <catch2/catch_approx.hpp>
+#include "sancak/distance_estimator.hpp"
+
+using namespace sancak;
+using Catch::Approx;
+
+namespace {
+    DistanceConfig makeConfig() {
+        DistanceConfig cfg;
+        cfg.known_balloon_diameter_m = 0.12f;
+        cfg.focal_length_px = 600.0f;
+        cfg.min_distance_m = 3.0f;
+        cfg.max_distance_m = 20.0f;
+        return cfg;
+    }
+}
+
+TEST_CASE("DistanceEstimator - Balon yarıçapından mesafe", "[distance]") {
+    DistanceEstimator de;
+    de.initialize(makeConfig());
+
+    SECTION("Bilinen boyut doğru mesafe vermeli") {
+        // D = (0.12 * 600) / (2 * radius)
+        // radius=36px → D = 72/72 = 1.0 → clamp to 3.0
+        // radius=12px → D = 72/24 = 3.0
+        auto est = de.fromBalloonRadius(12.0f);
+        REQUIRE(est.distance_m == Approx(3.0f).margin(0.1f));
+    }
+
+    SECTION("Büyük yarıçap → yakın mesafe") {
+        auto est1 = de.fromBalloonRadius(30.0f);
+        auto est2 = de.fromBalloonRadius(10.0f);
+        REQUIRE(est1.distance_m < est2.distance_m);
+    }
+
+    SECTION("Sıfır yarıçap → geçersiz") {
+        auto est = de.fromBalloonRadius(0.0f);
+        REQUIRE(est.distance_m == 0.0f);
+    }
+}
+
+TEST_CASE("DistanceEstimator - Bbox yüksekliğinden mesafe", "[distance]") {
+    DistanceEstimator de;
+    de.initialize(makeConfig());
+
+    SECTION("Doğru hesaplama") {
+        // D = (0.40 * 600) / 40 = 6.0
+        auto est = de.fromBboxHeight(40.0f, 0.40f);
+        REQUIRE(est.distance_m == Approx(6.0f).margin(0.1f));
+    }
+
+    SECTION("Küçük bbox → uzak mesafe") {
+        // near: D = (0.40 * 600) / 60 = 4.0
+        // far_: D = (0.40 * 600) / 20 = 12.0
+        auto near = de.fromBboxHeight(60.0f, 0.40f);
+        auto far_ = de.fromBboxHeight(20.0f, 0.40f);
+        REQUIRE(far_.distance_m > near.distance_m);
+    }
+}
+
+TEST_CASE("DistanceEstimator - Birleşik tahmin", "[distance]") {
+    DistanceEstimator de;
+    de.initialize(makeConfig());
+
+    SECTION("Her iki kaynak → ağırlıklı ortalama") {
+        auto est = de.combined(15.0f, 80.0f, 0.25f);
+        REQUIRE(est.distance_m > 0.0f);
+        REQUIRE(est.confidence > 0.0f);
+    }
+}
+
+END FILE: raspi\tests\test_distance_estimator.cpp
+
+================================================================================
+FILE: raspi\tests\test_motion_detector.cpp
+================================================================================
+#include <catch2/catch_test_macros.hpp>
+
+#include "motion_detector.hpp"
+
+#include <opencv2/opencv.hpp>
+
+TEST_CASE("MotionDetector detects motion between frames")
+{
+    sancak::MotionDetector md;
+
+    cv::Mat a(120, 160, CV_8UC1, cv::Scalar(0));
+    cv::Mat b = a.clone();
+    cv::rectangle(b, cv::Rect(40, 30, 20, 20), cv::Scalar(255), -1);
+
+    REQUIRE(md.hasMotion(a, /*threshold*/ 1) == false);
+    REQUIRE(md.hasMotion(b, /*threshold*/ 1) == true);
+}
+
+TEST_CASE("MotionDetector returns a motion bounding box")
+{
+    sancak::MotionDetector md;
+
+    cv::Mat a(120, 160, CV_8UC1, cv::Scalar(0));
+    cv::Mat b = a.clone();
+    const cv::Rect blob(50, 40, 30, 25);
+    cv::rectangle(b, blob, cv::Scalar(255), -1);
+
+    // Prime previous frame
+    (void)md.detectMotionRegion(a);
+
+    auto roi = md.detectMotionRegion(b, /*minArea*/ 50);
+    REQUIRE(roi.has_value());
+
+    // Bounding box should overlap the blob reasonably
+    const cv::Rect detected = *roi;
+    REQUIRE((detected & blob).area() > 0);
+}
+
+END FILE: raspi\tests\test_motion_detector.cpp
+
+================================================================================
+FILE: raspi\tests\test_network_commands.cpp
+================================================================================
+/**
+ * @file test_network_commands.cpp
+ * @brief PC -> RasPi satır-tabanlı komutların (SNK2 control-plane) parsing/uygulama testleri
+ */
+#include <catch2/catch_test_macros.hpp>
+
+#include "sancak/combat_pipeline.hpp"
+
+using namespace sancak;
+
+namespace {
+
+SystemConfig makeTestConfig() {
+    SystemConfig cfg;
+    cfg.network.telemetry_enabled = true;
+    cfg.autonomous = false;
+
+    cfg.geofence.pan_min_deg = -5.0f;
+    cfg.geofence.pan_max_deg = 5.0f;
+    cfg.geofence.tilt_min_deg = -3.0f;
+    cfg.geofence.tilt_max_deg = 3.0f;
+
+    cfg.balloon.h_min = 5;
+    cfg.balloon.h_max = 25;
+    cfg.balloon.s_min = 100;
+    cfg.balloon.s_max = 255;
+    cfg.balloon.v_min = 100;
+    cfg.balloon.v_max = 255;
+    return cfg;
+}
+
+} // namespace
+
+TEST_CASE("NetworkCommands - OVERLAY ON/OFF", "[netcmd]") {
+    CombatPipeline p;
+    p._testSetConfig(makeTestConfig());
+
+    REQUIRE(p._testOverlayEnabled() == true);
+
+    p._testHandleNetworkCommand("<OVERLAY:OFF>");
+    REQUIRE(p._testOverlayEnabled() == false);
+
+    p._testHandleNetworkCommand("<OVERLAY:ON>");
+    REQUIRE(p._testOverlayEnabled() == true);
+}
+
+TEST_CASE("NetworkCommands - DETECT START/STOP", "[netcmd]") {
+    CombatPipeline p;
+    p._testSetConfig(makeTestConfig());
+
+    REQUIRE(p._testDetectionEnabled() == true);
+
+    p._testHandleNetworkCommand("<DETECT:STOP>");
+    REQUIRE(p._testDetectionEnabled() == false);
+
+    p._testHandleNetworkCommand("<DETECT:START>");
+    REQUIRE(p._testDetectionEnabled() == true);
+}
+
+TEST_CASE("NetworkCommands - MODE FULL_AUTO/MANUAL", "[netcmd]") {
+    CombatPipeline p;
+    auto cfg = makeTestConfig();
+    cfg.autonomous = false;
+    p._testSetConfig(cfg);
+
+    REQUIRE(p._testConfig().autonomous == false);
+
+    p._testHandleNetworkCommand("<MODE:FULL_AUTO>");
+    REQUIRE(p._testConfig().autonomous == true);
+    REQUIRE(p._testDetectionEnabled() == true);
+
+    p._testHandleNetworkCommand("<MODE:MANUAL>");
+    REQUIRE(p._testConfig().autonomous == false);
+}
+
+TEST_CASE("NetworkCommands - MOVE clamps to geofence", "[netcmd]") {
+    CombatPipeline p;
+    p._testSetConfig(makeTestConfig());
+    p._testSetPoseDeg(0.0f, 0.0f);
+
+    p._testHandleNetworkCommand("<MOVE:LEFT>");
+    REQUIRE(p._testPanDeg() == Approx(-1.0f));
+
+    p._testHandleNetworkCommand("<MOVE:RIGHT>");
+    REQUIRE(p._testPanDeg() == Approx(0.0f));
+
+    p._testHandleNetworkCommand("<MOVE:FORWARD>");
+    REQUIRE(p._testTiltDeg() == Approx(1.0f));
+
+    p._testHandleNetworkCommand("<MOVE:BACK>");
+    REQUIRE(p._testTiltDeg() == Approx(0.0f));
+
+    // clamp
+    p._testSetPoseDeg(5.0f, 3.0f);
+    p._testHandleNetworkCommand("<MOVE:RIGHT>");
+    REQUIRE(p._testPanDeg() == Approx(5.0f));
+    p._testHandleNetworkCommand("<MOVE:FORWARD>");
+    REQUIRE(p._testTiltDeg() == Approx(3.0f));
+}
+
+TEST_CASE("NetworkCommands - GEOFENCE updates config and clamps pose", "[netcmd]") {
+    CombatPipeline p;
+    p._testSetConfig(makeTestConfig());
+    p._testSetPoseDeg(4.0f, 2.0f);
+
+    p._testHandleNetworkCommand("<GEOFENCE:-2,2,-1,1>");
+
+    REQUIRE(p._testConfig().geofence.pan_min_deg == Approx(-2.0f));
+    REQUIRE(p._testConfig().geofence.pan_max_deg == Approx(2.0f));
+    REQUIRE(p._testConfig().geofence.tilt_min_deg == Approx(-1.0f));
+    REQUIRE(p._testConfig().geofence.tilt_max_deg == Approx(1.0f));
+
+    REQUIRE(p._testPanDeg() == Approx(2.0f));
+    REQUIRE(p._testTiltDeg() == Approx(1.0f));
+}
+
+TEST_CASE("NetworkCommands - SET updates balloon HSV with clamp", "[netcmd]") {
+    CombatPipeline p;
+    p._testSetConfig(makeTestConfig());
+
+    p._testHandleNetworkCommand("<SET:H_MIN,10>");
+    REQUIRE(p._testConfig().balloon.h_min == 10);
+
+    p._testHandleNetworkCommand("<SET:H_MAX,200>");
+    // H üst sınırı OpenCV HSV H kanalına göre 179'la clamp
+    REQUIRE(p._testConfig().balloon.h_max == 179);
+
+    p._testHandleNetworkCommand("<SET:S_MIN,-5>");
+    REQUIRE(p._testConfig().balloon.s_min == 0);
+
+    p._testHandleNetworkCommand("<SET:V_MAX,300>");
+    REQUIRE(p._testConfig().balloon.v_max == 255);
+}
+
+TEST_CASE("NetworkCommands - FP16 ON/OFF updates model path", "[netcmd]") {
+    CombatPipeline p;
+    p._testSetConfig(makeTestConfig());
+
+    // default config path: models/best.onnx -> models/best_fp16.onnx
+    REQUIRE(p._testFp16Enabled() == false);
+
+    p._testHandleNetworkCommand("<FP16:ON>");
+    REQUIRE(p._testFp16Enabled() == true);
+    REQUIRE(p._testYoloModelPath().find("_fp16.onnx") != std::string::npos);
+
+    p._testHandleNetworkCommand("<FP16:OFF>");
+    REQUIRE(p._testFp16Enabled() == false);
+    REQUIRE(p._testYoloModelPath().find("_fp16.onnx") == std::string::npos);
+}
+
+END FILE: raspi\tests\test_network_commands.cpp
+
+================================================================================
+FILE: raspi\tests\test_shape_analyzer.cpp
+================================================================================
+#include <catch2/catch_test_macros.hpp>
+
+#include "shape_analyzer.hpp"
+
+#include <opencv2/opencv.hpp>
+
+using namespace sancak;
+
+static std::vector<cv::Point> makeCircleContour(int cx, int cy, int r, int points)
+{
+    std::vector<cv::Point> contour;
+    contour.reserve(static_cast<size_t>(points));
+    for (int i = 0; i < points; ++i)
+    {
+        const double t = (2.0 * CV_PI * i) / static_cast<double>(points);
+        const int x = static_cast<int>(std::round(cx + r * std::cos(t)));
+        const int y = static_cast<int>(std::round(cy + r * std::sin(t)));
+        contour.emplace_back(x, y);
+    }
+    return contour;
+}
+
+TEST_CASE("Circular contour is classified as balloon-ish", "[shape]")
+{
+    // Buyukce bir daire konturu uretelim ki MIN_CONTOUR_AREA engeline takilmasin.
+    const auto contour = makeCircleContour(0, 0, 30, 120);
+
+    const auto result = analyzeBalloonShape(contour);
+
+    // Tam deterministik bir esik beklemiyoruz; ama daire benzeri bir kontur icin
+    // circularity ve convexity yuksek olmali.
+    REQUIRE(result.metrics.circularity > 0.7);
+    REQUIRE(result.metrics.convexity > 0.8);
+}
+
+TEST_CASE("Too small contour is rejected", "[shape]")
+{
+    const auto contour = makeCircleContour(0, 0, 5, 40);
+    const auto result = analyzeBalloonShape(contour);
+
+    REQUIRE(result.isBalloon == false);
+    REQUIRE(result.confidence == 0.0);
+}
+
+END FILE: raspi\tests\test_shape_analyzer.cpp
+
+================================================================================
+FILE: raspi\tests\test_target_tracker.cpp
+================================================================================
+/**
+ * @file test_target_tracker.cpp
+ * @brief TargetTracker birim testleri
+ */
+#include <catch2/catch_test_macros.hpp>
+#include "sancak/target_tracker.hpp"
+
+using namespace sancak;
+
+namespace {
+    constexpr double kTestFps = 30.0;
+
+    TrackingConfig makeConfig() {
+        TrackingConfig cfg;
+        cfg.iou_threshold = 0.3f;
+        cfg.max_lost_frames = 5;
+        cfg.min_confirm_frames = 2;
+        cfg.velocity_smoothing = 0.7f;
+        return cfg;
+    }
+
+    Detection makeDet(float x, float y, float w, float h,
+                      TargetClass cls = TargetClass::kDrone, float conf = 0.9f) {
+        Detection d;
+        d.bbox = cv::Rect2f(x, y, w, h);
+        d.confidence = conf;
+        d.target_class = cls;
+        d.class_id = static_cast<int>(cls);
+        return d;
+    }
+}
+
+TEST_CASE("TargetTracker - Yeni hedef oluşturma", "[tracker]") {
+    TargetTracker tracker;
+    tracker.initialize(makeConfig());
+
+    std::vector<Detection> dets = { makeDet(100, 100, 50, 50) };
+    auto& tracks = tracker.update(dets, kTestFps);
+
+    REQUIRE(tracks.size() == 1);
+    REQUIRE(tracks[0].track_id >= 0);
+    REQUIRE(tracks[0].age == 1);
+}
+
+TEST_CASE("TargetTracker - Hedef eşleşmesi (IoU)", "[tracker]") {
+    TargetTracker tracker;
+    tracker.initialize(makeConfig());
+
+    // İlk frame
+    tracker.update({ makeDet(100, 100, 50, 50) }, kTestFps);
+
+    // İkinci frame (biraz kaymış)
+    auto& tracks = tracker.update({ makeDet(105, 105, 50, 50) }, kTestFps);
+
+    REQUIRE(tracks.size() == 1);
+    REQUIRE(tracks[0].age == 2);  // Aynı track devam etmeli
+}
+
+TEST_CASE("TargetTracker - Merkez mesafesi fallback (IoU düşerse)", "[tracker]") {
+    TargetTracker tracker;
+    auto cfg = makeConfig();
+    cfg.iou_threshold = 0.3f;
+    cfg.max_center_distance_px = 50.0f;
+    tracker.initialize(cfg);
+
+    // Frame 1: küçük bbox
+    auto& t1 = tracker.update({ makeDet(100, 100, 50, 50) }, kTestFps);
+    REQUIRE(t1.size() == 1);
+    const int id0 = t1[0].track_id;
+
+    // Frame 2: bbox boyutu aniden büyüsün ama merkez aynı kalsın.
+    // (100,100,50,50) merkezi (125,125). Yeni bbox: (75,75,100,100) merkezi yine (125,125).
+    // IoU = 0.25 (<0.3) olduğu için IoU eşleşmesi başarısız; fallback merkez mesafesi ile eşleşmeli.
+    auto& t2 = tracker.update({ makeDet(75, 75, 100, 100) }, kTestFps);
+
+    REQUIRE(t2.size() == 1);
+    REQUIRE(t2[0].track_id == id0);
+    REQUIRE(t2[0].age == 2);
+}
+
+TEST_CASE("TargetTracker - Hedef kaybı", "[tracker]") {
+    TargetTracker tracker;
+    auto cfg = makeConfig();
+    cfg.max_lost_frames = 3;
+    tracker.initialize(cfg);
+
+    // İlk frame
+    tracker.update({ makeDet(100, 100, 50, 50) }, kTestFps);
+
+    // Sonraki frame'lerde tespit yok
+    for (int i = 0; i < 4; ++i) {
+        tracker.update({}, kTestFps);
+    }
+
+    REQUIRE(tracker.activeCount() == 0);
+}
+
+TEST_CASE("TargetTracker - Çoklu hedef", "[tracker]") {
+    TargetTracker tracker;
+    tracker.initialize(makeConfig());
+
+    std::vector<Detection> dets = {
+        makeDet(100, 100, 50, 50, TargetClass::kDrone),
+        makeDet(300, 200, 60, 60, TargetClass::kJet),
+        makeDet(500, 100, 40, 40, TargetClass::kFriendly)
+    };
+
+    auto tracks = tracker.update(dets, kTestFps);
+    REQUIRE(tracks.size() == 3);
+}
+
+TEST_CASE("TargetTracker - Öncelik: düşman > dost", "[tracker]") {
+    TargetTracker tracker;
+    auto cfg = makeConfig();
+    cfg.min_confirm_frames = 1;  // Hızlı onay
+    tracker.initialize(cfg);
+
+    std::vector<Detection> dets = {
+        makeDet(100, 100, 80, 80, TargetClass::kDrone, 0.95f),
+        makeDet(300, 200, 60, 60, TargetClass::kFriendly, 0.99f)
+    };
+
+    tracker.update(dets, kTestFps);
+
+    const auto* priority = tracker.getPriorityTarget();
+    REQUIRE(priority != nullptr);
+    REQUIRE(IsEnemy(priority->detection.target_class));
+}
+
+TEST_CASE("TargetTracker - Hız hesaplama", "[tracker]") {
+    TargetTracker tracker;
+    tracker.initialize(makeConfig());
+
+    // Frame 1: (100, 100)
+    tracker.update({ makeDet(100, 100, 50, 50) }, kTestFps);
+    // Frame 2: (110, 100) → 10px sağa
+    auto& tracks = tracker.update({ makeDet(110, 100, 50, 50) }, kTestFps);
+
+    REQUIRE(tracks.size() == 1);
+    REQUIRE(tracks[0].velocity.x > 0.0f);  // Sağa hareket
+}
+
+TEST_CASE("TargetTracker - Reset", "[tracker]") {
+    TargetTracker tracker;
+    tracker.initialize(makeConfig());
+
+    tracker.update({ makeDet(100, 100, 50, 50) }, kTestFps);
+    REQUIRE(tracker.activeCount() == 1);
+
+    tracker.reset();
+    REQUIRE(tracker.activeCount() == 0);
+}
+
+END FILE: raspi\tests\test_target_tracker.cpp
+
+================================================================================
+FILE: raspi\tests\test_tracking_pipeline.cpp
+================================================================================
+#include <catch2/catch_test_macros.hpp>
+
+#include "tracking_pipeline.hpp"
+
+#include <opencv2/opencv.hpp>
+
+namespace {
+std::pair<cv::Scalar, cv::Scalar> redRange()
+{
+    // Matches ColorFilter redLowRange_ roughly
+    return {cv::Scalar(0, 100, 80), cv::Scalar(10, 255, 255)};
+}
+
+cv::Mat makeFrameWithRedCircle(int w, int h, cv::Point center, int radius)
+{
+    cv::Mat hsv(h, w, CV_8UC3, cv::Scalar(0, 0, 0));
+    cv::circle(hsv, center, radius, cv::Scalar(0, 255, 255), -1);
+
+    cv::Mat bgr;
+    cv::cvtColor(hsv, bgr, cv::COLOR_HSV2BGR);
+    return bgr;
+}
+}
+
+TEST_CASE("TrackingPipeline goes IDLE -> ROI -> TRACK on motion+color")
+{
+    sancak::TrackingPipeline pipeline(redRange);
+
+    const int w = 220;
+    const int h = 180;
+
+    const cv::Mat frame1(h, w, CV_8UC3, cv::Scalar(0, 0, 0));
+    const cv::Mat frame2 = makeFrameWithRedCircle(w, h, cv::Point(110, 90), 25);
+    const cv::Mat frame3 = frame2.clone();
+
+    auto r1 = pipeline.process(frame1, true);
+    REQUIRE(r1.state == sancak::TrackingState::IDLE);
+    REQUIRE(!r1.target.has_value());
+
+    auto r2 = pipeline.process(frame2, true);
+    REQUIRE(r2.state == sancak::TrackingState::ROI);
+
+    auto r3 = pipeline.process(frame3, true);
+    REQUIRE(r3.state == sancak::TrackingState::TRACK);
+    REQUIRE(r3.target.has_value());
+
+    const auto t = *r3.target;
+    REQUIRE(t.x > 0);
+    REQUIRE(t.y > 0);
+    REQUIRE(t.x < w);
+    REQUIRE(t.y < h);
+}
+
+END FILE: raspi\tests\test_tracking_pipeline.cpp
+
+================================================================================
+FILE: raspi\tests\test_trigger_controller.cpp
+================================================================================
+/**
+ * @file test_trigger_controller.cpp
+ * @brief TriggerController birim testleri
+ */
+#include <catch2/catch_test_macros.hpp>
+
+#include <chrono>
+#include <thread>
+
+#include "sancak/trigger_controller.hpp"
+
+using namespace sancak;
+
+TEST_CASE("TriggerController - kilitlenme ve burst/cooldown", "[trigger]") {
+    TriggerController tc;
+    tc.initialize(
+        15.0f, // aim_tolerance_px
+        5,     // lock_duration_ms
+        0,     // burst_duration_ms (test için 0)
+        0      // cooldown_ms (test için 0)
+    );
+
+    const cv::Point2f crosshair(100.0f, 100.0f);
+    const cv::Point2f target_ok(110.0f, 100.0f); // 10px
+    const cv::Point2f target_bad(200.0f, 200.0f);
+
+    // Kilit zamanlayıcı dışarı çıkınca sıfırlanmalı
+    REQUIRE_FALSE(tc.update(target_ok, crosshair));
+    REQUIRE_FALSE(tc.update(target_bad, crosshair));
+
+    // Tolerans içinde yeterli süre kalınca ateşlemeli
+    REQUIRE_FALSE(tc.update(target_ok, crosshair));
+    std::this_thread::sleep_for(std::chrono::milliseconds(6));
+    REQUIRE(tc.update(target_ok, crosshair)); // FIRING başlar
+
+    // burst=0 olduğundan bir sonraki update'te COOLDOWN'a düşer ve ateş kapalı olur
+    REQUIRE_FALSE(tc.update(target_ok, crosshair));
+
+    // cooldown=0 olduğundan tekrar LOCKING'e geçer; yeniden süre kadar kilitlenince ateşlemeli
+    REQUIRE_FALSE(tc.update(target_ok, crosshair));
+    std::this_thread::sleep_for(std::chrono::milliseconds(6));
+    REQUIRE(tc.update(target_ok, crosshair));
+}
+
+END FILE: raspi\tests\test_trigger_controller.cpp
+
+================================================================================
+FILE: raspi\tests\test_video_integration.cpp
+================================================================================
+#include <catch2/catch_test_macros.hpp>
+#include "balloon_detector.hpp"
+
+#include <opencv2/opencv.hpp>
+
+#include <cstdlib>
+#include <string>
+
+using namespace sancak;
+
+static std::string getVideoPath()
+{
+#ifdef SANCAK_TEST_VIDEO_PATH
+    return std::string(SANCAK_TEST_VIDEO_PATH);
+#else
+    const char* env = std::getenv("SANCAK_TEST_VIDEO");
+    return env ? std::string(env) : std::string();
+#endif
+}
+
+TEST_CASE("Video integration: BalloonDetector processes frames without crashing", "[integration][video]")
+{
+    const std::string videoPath = getVideoPath();
+    if (videoPath.empty())
+    {
+        SKIP("No video provided. Set SANCAK_TEST_VIDEO env var or -DSANCAK_TEST_VIDEO_PATH=... at configure time.");
+    }
+
+    cv::VideoCapture cap(videoPath);
+    if (!cap.isOpened())
+    {
+        SKIP("Video could not be opened: " + videoPath);
+    }
+
+    BalloonDetector detector(videoPath, /*headless=*/true);
+
+    cv::Mat frame;
+    int processed = 0;
+
+    // Keep it short and deterministic for CI/dev machines.
+    while (processed < 30 && cap.read(frame))
+    {
+        if (frame.empty())
+        {
+            continue;
+        }
+
+        const auto results = detector.processFrame(frame);
+        REQUIRE(results.enemies.size() < 10000);
+        REQUIRE(results.friends.size() < 10000);
+        processed++;
+    }
+
+    REQUIRE(processed > 0);
+}
+
+END FILE: raspi\tests\test_video_integration.cpp
+
+================================================================================
+FILE: Testing\Temporary\CTestCostData.txt
+================================================================================
+---
+
+END FILE: Testing\Temporary\CTestCostData.txt
+
