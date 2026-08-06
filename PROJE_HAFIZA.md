@@ -6,6 +6,26 @@
 
 ---
 
+## ▶ SIRADAKİ ADIM (son güncelleme: 2026-08-06, Oturum 8)
+
+**Donanım elde VARSA →** Aşama 1'in ilk adımı: beyne küçük bir "seri portu aç + gelen Status'ları
+ekrana bas" modu ekle (~yarım oturum), Mega'yı USB'ye tak, **motorsuz el sıkışma testi** yap.
+Doğrulanacaklar: CRC gerçek hatta tutuyor mu, keepalive Mega'nın 300ms bekçisini besliyor mu,
+homing FAULT'a düşüyor mu.
+
+**Donanım elde YOKSA →** Aşama 0 + kamera yakalama: replay altyapısı ve HSV segmentasyonun
+C++'a taşınması. Böylece donanım geldiğinde yürüyen iskeletin görü yarısı hazır olur.
+
+> Tam yol haritası: **Bölüm 8**. Kapanmış kararlar: **Bölüm 7**. Balistik uyarısı: **Bölüm 3.2**.
+
+**Mevcut durum tek cümlede:** Karar verebilen bir beyin ve hareket edebilen bir kas var;
+gözler bağlı değil, hiçbir şey gerçek motora takılmadı.
+
+**Derleme/test durumu:** beyin 35/35 Catch2 testi geçiyor · Mega firmware derleniyor (Flash %5)
+· simülasyon demosu çalışıyor · GitHub'a push edilmiş (5 commit)
+
+---
+
 ## 1. Proje Kimliği
 
 - **Yarışma:** TEKNOFEST Çelikkubbe Hava Savunma Sistemleri Yarışması (2026 dönemi KTR verildi)
@@ -39,6 +59,15 @@
 4. **Öncelik:** Görev zarfı sınıf önceliği + YOLO güven skoru + Age Bonus formülü
 
 ### 3.2 Balistik / Atış Kontrol
+
+> ⚠️ **KRİTİK BULGU (2026-08-06) — teorik balistik model muhtemelen YANLIŞ:**
+> Malzeme listesinde **Maple Leaf 70 derece hop-up lastiği** var. Hop-up mermiye geri dönüş verir,
+> Magnus etkisiyle yerçekimini **kısmen iptal eder** — airsoftta yörünge 30-40 m'ye kadar düz olacak
+> şekilde ayarlanır. Yani 15 m'de hesapladığımız **13,6 cm düşüş gerçekte sıfıra yakın** olabilir;
+> modele körü körüne güvenirsek namluyu 13 cm fazla kaldırıp sistematik olarak yukarıdan ıskalarız.
+> Ayrıca konfigürasyondaki namlu hızı **90 m/s ama tüfek 330-380 FPS = 100-116 m/s** → girdi %10-25 hatalı.
+> **Sonuç: LUT (saha kalibrasyon tablosu) süs değil, doğruluğun belkemiği.** Teorik model "ilk tahmin",
+> gerçek değerler Aşama 2'de atış testiyle ölçülecek.
 - Pinhole modeli + Lidar füzyonu ile mesafe; dinamik odak kalibrasyonu
 - Lead (önleme): ToF hesapla, hedefin önüne nişan al; 0.5·g·t² düşüş; 5cm kamera-namlu paralaks düzeltmesi
 - Doğrusal LUT interpolasyonu (saha kalibrasyonu); Geofence yazılımsal clamping (çift katman: hareket alanı + atış alanı)
@@ -115,12 +144,32 @@
 ## 5. Dosya Envanteri
 
 ```
-sancak/
+sancak/                          ← git deposu (main), GitHub: saaaalih/sancakhavasavunma (private)
 ├── PROJE_HAFIZA.md              ← bu dosya (her oturum güncelle!)
+├── README.md                    ← depo yapısı + hızlı başlangıç komutları
 ├── docs/
 │   ├── index_gomulu.md          ← gömülü taraf fonksiyon indexi
 │   ├── index_goruntu_isleme.md  ← görüntü işleme indexi
 │   └── index_beyin.md           ← beyin (RPi ana yazılım) indexi
+├── ortak/protocol/              ← TEK KAYNAK protokol (Mega + Beyin ortak)
+│   ├── ProtocolDef.h            ← v2: frame + payload'lar + CRC16 tablosu
+│   ├── FrameParser.h            ← header-resync parser + buildFrame (heap yok)
+│   └── StatusBits.h             ← error_code bit tanımları
+├── gomulu/                      ← Arduino Mega firmware (PlatformIO)
+│   ├── platformio.ini           ← env:mega + env:native
+│   ├── src/{main,config,step_control,safety,trigger,homing}.{cpp,h}
+│   └── test/test_protocol/      ← Unity testleri (Windows'ta gcc gerekiyor)
+├── beyin/                       ← Raspberry Pi 5 combat pipeline (CMake, C++17)
+│   ├── include/sancak/*.hpp     ← ballistics, uart_link, combat_* , trigger_discipline
+│   ├── src/*.cpp                ← + main.cpp (donanımsız simülasyon demosu)
+│   └── tests/                   ← 35 Catch2 testi + fake_transport.hpp
+├── goruntu/                     ← Python görüntü prototipi (venv)
+│   ├── src/{main,segmentation}.py
+│   └── requirements.txt
+├── gcs/README.md                ← C++ ImGui taşıma planı (kod yok)
+├── referans/                    ← SALT OKUNUR önceki dönem kodu
+│   ├── arkadas_repo/            ← 123 dosya (YOLO, tracker, ağ, ImGui GCS, 40 test)
+│   └── ui_pyside6_prototip/     ← PySide6 görev arayüzü denemesi
 ├── ardunanokodu_copy_20251120173255/
 │   └── *.ino                    ← eski Mega kodu (KTR ile uyumsuz, buglu)
 └── depo/                        ← raporlar
@@ -143,14 +192,97 @@ sancak/
 - Düşük ışıkta hedef kaçırma → revizyonla %92 uyum
 - Catch2 birim testleri + LLVM libFuzzer parser fuzz testleri yapıldığı raporlanıyor (kod depoda yok)
 
-## 7. Açık Sorular / Karar Bekleyenler
-- (Bu bölüm oturumlar arasında güncellenecek — kullanıcıyla tartışılan kararlar buraya işlenecek)
-- [ ] Seneye hedef donanım kesinleşecek mi? (KTR nihai: Mega + step; kod: DC motor — hangisi gerçekte elde var?)
-- [ ] Gömülü platform Arduino Mega mı kalacak, STM32/RP2040'a mı geçilecek?
-- [ ] Ortam/derleme araçları: PlatformIO? CMake? Simülasyon stratejisi?
-- [ ] GCS (Rust) bu revizyon kapsamında mı?
+## 7. Alınan Kararlar (kapanmış) ve Açık Sorular
 
-## 8. Oturum Günlüğü
+### Kapanmış kararlar — bir daha tartışılmayacak
+| Konu | Karar | Tarih |
+|---|---|---|
+| Motor mimarisi | Kapalı çevrim step + Pulse/Dir (KTR nihai) | 2026-08-06 |
+| Gömülü kart | Arduino Mega 2560 kalıyor | 2026-08-06 |
+| Araç zinciri | Gömülü: PlatformIO · Beyin/GCS: CMake C++17 | 2026-08-06 |
+| Kod tabanı | SIFIRDAN; arkadaşın kodu `referans/` salt-okunur, modüller tek tek taşınır | 2026-08-06 |
+| GCS teknolojisi | **C++ ImGui** (KTR'deki Rust planı İPTAL — çalışan kod var, tek dil) | 2026-08-06 |
+| Tetik yetkisi | Burst/cooldown KARARI beyinde; Mega'da yalnız donanımsal emniyet (800ms tavan + akış kesilince kilit) | 2026-08-06 |
+| Görüntü dili | **C++ (aynı süreç içinde)**; Python yalnızca laboratuvar tezgâhı (model eğitimi, eşik taraması, çevrimdışı analiz) | 2026-08-06 |
+| Nişan döngüsü | Kapalı döngü — Mega'nın bildirdiği gerçek açı baz alınır (protokol v2) | 2026-08-06 |
+
+### Açık sorular
+- [ ] **Donanım erişimi:** Step motor/sürücü/taret şu an fiziksel olarak elde var mı? (Aşama 1'in başlayabilmesi buna bağlı)
+- [ ] Yerel manuel mod (Nano + joystick) gerekli mi? KTR nihai şemada joystick GCS tarafında
+- [ ] Kronograf erişimi var mı? (gerçek namlu hızı ölçümü için)
+- [ ] Lidar modeli seçildi mi / elde mi?
+
+## 8. YOL HARİTASI (2026-08-06'da kararlaştırıldı)
+
+**Ana strateji: "Yürüyen İskelet".** Yeni özellik eklemeden önce, elimizdekilerle mümkün olan
+en ince uçtan uca dilimi GERÇEK donanımda çalıştır: **webcam → HSV balon tespiti → C++ pipeline
+→ gerçek Mega → taret döner + tetik tıklar.** YOLO yok, Lidar yok, GCS yok.
+Gerekçe: entegrasyon borcu takımları yarışmaya iki hafta kala yakar. Bu dilim bir kez çalışınca
+YOLO/takipçi/IFF/Lidar/GCS hepsi *çalışan bir sisteme yükseltme* olur, yeni entegrasyon kumarı değil.
+
+⚠️ Şu an 35 testin hepsi **kusursuz, gecikmesiz, sonsuz ivmeli sahte Mega'ya** karşı geçiyor.
+Gerçek motor ilk döndüğünde bugünkü varsayımların bir kısmı çürüyecek — bunu erken öğrenmek ucuz.
+
+### Aşama 0 — donanımsız borçlar (hemen yapılabilir)
+- [ ] LUT interpolasyonunu `ballistics`'e ekle (tablo boş kalır ama saha ölçümü girilir girilmez kullanılır)
+- [ ] Limit switch'leri kesme tabanlı yap (şu an polled)
+- [ ] Pipeline'a **replay** (kayıttan besleme) yeteneği — C++ taşımalarını doğrulamanın temeli
+- [ ] MinGW kur → `pio test -e native` Windows'ta koşsun
+
+### Aşama 1 — İLK DONANIM TEMASI ⭐ (kritik, en yüksek risk azaltma)
+- [ ] Motorsuz el sıkışma: Mega USB'ye takılı, beyin Status alıyor, keepalive Mega'nın bekçisini besliyor,
+      CRC gerçek hatta tutuyor, homing FAULT'a düşmüyor → beyne küçük bir "seri aç + Status bas" modu lazım (~yarım oturum)
+- [ ] Tek eksen, en düşük hız, el E-Stop'ta: yön doğru mu, 1 derece kaç adım, enable polaritesi, homing yönü
+- [ ] **Çıktı:** `gomulu/src/config.h`'deki tüm `TODO(saha)` işaretlerinin gerçek sayılarla dolması
+
+### Aşama 2 — balistik gerçeği
+- [ ] Taret sabit, 5/7,5/10/12,5/15 m'ye onar atış, sapmaları ölç → LUT'u doldur
+- [ ] Hop-up etkisini ölç (aşağıdaki uyarıya bak — düşüş modeli büyük ihtimalle iptal edilecek)
+- [ ] Kronografla gerçek namlu hızını ölç
+
+### Aşama 3 — görü entegrasyonu
+Dikiş noktası zaten hazır: pipeline kameradan/YOLO'dan hiçbir şey bilmiyor, sadece
+`std::vector<TargetSnapshot>` tüketiyor. Entegrasyon = bu listeyi doldurmak.
+Modül sırası (her adımda sistem çalışır kalır):
+- [ ] Kamera yakalama (C++)
+- [ ] HSV segmentasyon taşıması → **[burada yürüyen iskelet tamamlanır]**
+- [ ] YOLO (referanstan taşı) → takipçi → IFF → Lidar füzyonu
+- **Doğrulama yöntemi:** aynı saha kaydı hem Python prototipine hem C++ modülüne verilir,
+  çıktılar karşılaştırılır. "Çalışıyor gibi" değil, "Python'la aynı sonucu veriyor" diye kanıtlanır.
+
+### Aşama 4 — ağ + yer istasyonu
+- [ ] SNK1 (UDP video) + SNK2 (TCP telemetri) taşıması
+- [ ] **Heartbeat** (500ms gönder / 1500ms timeout) — KTR'de vaat edilmiş, hiçbir kodda YOK
+- [ ] ImGui GCS taşıması
+
+### Aşama 5 — emniyet tamamlama
+- [ ] Sentinel Watchdog (SCHED_FIFO, ana döngüden izole)
+- [ ] Lidar sürücüsü (şu an sadece mock)
+- [ ] Uçtan uca fail-safe senaryo testleri
+
+### ⚠️ Görü entegrasyonunda iki tasarım tuzağı (mimariyi şimdiden buna göre kur)
+1. **Kontrol döngüsü çıkarımı BEKLEMEMELİ.** Pi 5'te YOLO-nano 640px ≈ 25-35 ms; 50 ms bütçede
+   pay bırakmaz. YOLO ayrı iş parçacığında yakalayabildiği hızda (~12-15 Hz) koşsun; kontrol döngüsü
+   sabit yüksek hızda (40-50 Hz) dönüp **son tespit + takipçi hız tahmini** ile aradaki boşluğu doldursun.
+   (Referanstaki `InferenceWorker` tam bu ayrım için.)
+2. **Gecikme telafisi.** Tespit tarete komut olduğunda 40-60 ms eskimiş olur; hedef 200 px/s giderse
+   bu 8-12 px hata = 15 px toleransın neredeyse tamamı. Karelere zaman damgası bas, takipçi hızıyla
+   "şu ana" ekstrapole et. Ayrıca ateşi tespit tazeliğine bağla: son GERÇEK tespit >100 ms eskiyse ateş etme.
+
+## 9. Oturum Günlüğü
+
+### 2026-08-06 — Oturum 8 (durum değerlendirmesi + yol haritası) — KOD YAZILMADI
+- Sistemin kara kutu değerlendirmesi yapıldı. **Özet teşhis: "karar verebilen bir beyin ve hareket
+  edebilen bir kas var, ama gözler bağlı değil ve hiçbir şey gerçek motora takılmadı."**
+- **Yol haritası kararlaştırıldı** (Bölüm 8) — ana strateji "Yürüyen İskelet"
+- **Görü entegrasyon mimarisi kararlaştırıldı:** C++ aynı süreçte (gerekçe: referansta zaten C++ ve
+  40 testli, port iş yükü az; Python GC duraksaması 50 ms bütçede emniyet döngüsünü geciktirir;
+  tek süreç = tek bekçi). Python laboratuvar tezgâhı olarak kalır
+- **Kritik balistik bulgu:** hop-up lastiği + yanlış namlu hızı → teorik düşüş modeli şüpheli (Bölüm 3.2)
+- **İki tasarım tuzağı belgelendi:** çıkarım/kontrol hız ayrıştırması, gecikme telafisi (Bölüm 8 sonu)
+- Simülasyonların **neyi kanıtlamadığı** netleştirildi: nişan yakınsaması, motor dinamiği, gerçek
+  tespit performansı, mesafe doğruluğu test EDİLMEDİ — testler yalnızca mantık ve zamanlama doğruluyor
+- Model Fable 5 → Opus 5 olarak değiştirildi (rutin işler için; kritik tasarımda Fable önerildi)
 
 ### 2026-08-06 — Oturum 7 (Protokol v2 — kapalı döngü nişan)
 - **`ProtocolDef.h` v2:** StatusPayload'a `pan_deg`/`tilt_deg` eklendi (`SANCAK_PROTO_VERSION 2`).
