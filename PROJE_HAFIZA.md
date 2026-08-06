@@ -152,6 +152,20 @@ sancak/
 
 ## 8. Oturum Günlüğü
 
+### 2026-08-06 — Oturum 3 (ortam kurulumu)
+- **Kararlar:** kod tabanı SIFIRDAN (arkadaşın kodu `referans/` altında salt-okunur, modüller tek tek taşınacak);
+  GCS C++ ImGui devam (Rust iptal)
+- **Kurulan yapı:** `gomulu/` (PlatformIO, Mega firmware iskeleti: FrameParser alıcı + AccelStepper Pulse/Dir +
+  Safety + TriggerServo), `beyin/` (CMake C++17: balistik çekirdek + Catch2), `goruntu/` (Python prototip:
+  HSV segmentasyon + webcam demo), `gcs/` (taşıma planı), `ortak/protocol/` (ProtocolDef.h + FrameParser.h TEK KAYNAK)
+- **Doğrulama:** beyin derlendi (VS2022 + pip cmake), **7/7 Catch2 testi geçti**; Mega firmware derlendi (Flash %5)
+- **Git:** repo kuruldu, ilk commit atıldı (172 dosya)
+- **Bilinen sorunlar:** (1) `pio test -e native` Windows'ta gcc ister — MinGW kurulumu TODO (parser zaten beyin
+  testlerinde doğrulandı; Linux CI'da da koşar). (2) `ProtocolDef.h`'teki kapsamsız `enum MsgType` isim çakıştırıyor
+  (Trigger) — bu yüzden gömülü sınıf adı `TriggerServo`; ileride ortak dosya `enum class`'a geçirilebilir (RPi
+  tarafıyla birlikte). (3) CMake yolu: `C:\Users\salih2\AppData\Roaming\Python\Python310\site-packages\cmake\data\bin`
+- Araçlar: cmake + platformio pip ile kuruldu (`py -m platformio ...`, `py -m cmake ...`)
+
 ### 2026-08-06 — Oturum 2 (devam)
 - Kullanıcı kararları: **motor = step (KTR nihai)**, **kart = Arduino Mega**, **araçlar = PlatformIO + CMake**,
   **kapsam = 4 katman + görüntü önce Python prototip + git repo kurulacak**

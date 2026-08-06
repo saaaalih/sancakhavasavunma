@@ -69,9 +69,23 @@ RPi tarafı `TurretController` şu an hem ASCII `<M:pan,tilt>` hem binary protok
 | Tetik | Servo motor PWM (silah tetiğini fiziksel çeker) |
 | Yerel manuel | Nano (joystick) — ama KTR nihai şemada joystick GCS tarafında; I2C yerel kontrol yalnızca saha testi için |
 
-## Yazılacak Modüller (plan — ortam kurulunca dosyalara bölünecek)
-- [ ] `step_control` — Pulse/Dir üretimi, ivme rampalama (trapez profil), mikro adım konfigürasyonu
-- [ ] `protocol` — çerçeveleme, CRC16-CCITT, header-resync parser (fuzz-test edilebilir, platformdan bağımsız saf C++)
-- [ ] `safety` — E-Stop ISR, limit switch ISR, watchdog/failsafe timer, tetik kilidi
-- [ ] `trigger` — servo tetik kontrolü. **KARAR (2026-08-06):** burst/cooldown karar mantığı BEYİNDE; Mega'da yalnızca donanımsal emniyet (max tetik süresi sınırı + veri akışı kesilince otomatik kilit = Aptal Aktüatör)
-- [ ] `state_machine` — IDLE/MANUAL/AUTO/ESTOP
+## YENİ FIRMWARE — gomulu/ (PlatformIO, 2026-08-06'da kuruldu, DERLENIYOR)
+
+| Dosya | Sınıf/İçerik | Ne yapar |
+|---|---|---|
+| `platformio.ini` | env:mega (atmelavr) + env:native (birim test) | AccelStepper + Servo bağımlılıkları; `-I../ortak` ile ortak protokol |
+| `src/config.h` | — | TÜM pinler, adım/derece oranları, hız/ivme, SERT açı limitleri, tetik/haberleşme emniyet süreleri. `TODO(saha)` işaretli kalibrasyon değerleri |
+| `src/main.cpp` | setup/loop + handleFrame + sendStatus | Seri→FrameParser→Aim/Trigger/SafeLock işleme; her döngü: safety.update → hareket/tetik süzgeci → steppers.run → 100ms'de Status telemetrisi |
+| `src/step_control.h` | `StepControl` | AccelStepper (Pulse/Dir) sarmalayıcı; `moveToDeg` (sert limit kelepçeli), `holdPosition`, `run`, açı okuma. Homing TODO |
+| `src/safety.h` | `Safety` | E-Stop FALLING kesmesi (kalıcı, reset gerekir), 4x limit switch, haberleşme bekçisi (300ms → commsLost), softLock; `fireAllowed()`/`motionAllowed()`/`errorCode()` |
+| `src/trigger.h` | `TriggerServo` | Servo tetik; donanımsal max 800ms basılı kalma sınırı; emniyet süzgecinden geçmeden ateş yok. (Ad `Trigger` OLAMAZ: MsgType::Trigger enumeratörüyle çakışır) |
+| `test/test_protocol/test_frame_parser.cpp` | 5 Unity testi | Geçerli çerçeve, CRC ret, çöp sonrası resync, timeout reset, aşırı len ret. ⚠️ Windows'ta gcc yok → `pio test -e native` şimdilik koşmuyor (beyin Catch2 testleri aynı kodu doğruluyor) |
+
+Ortak protokol: `ortak/protocol/ProtocolDef.h` (arkadaşın dosyası, değiştirilmedi) + `ortak/protocol/FrameParser.h` (yeni: header-resync + CRC + timeout parser + buildFrame; heap yok, Arduino+PC uyumlu)
+
+### Sonraki adımlar (gömülü)
+- [ ] Homing rutini (limit switch'e sürerek 0 referansı)
+- [ ] Limit switch'leri kesme tabanlı yap (şu an polled)
+- [ ] Manuel mod (yerel joystick) gerekli mi karar ver — KTR nihai şemada joystick GCS'de
+- [ ] Enable polaritesi + adım/derece oranı sahada doğrula (`TODO(saha)` işaretleri)
+- [ ] MinGW kur → native testler Windows'ta da koşsun

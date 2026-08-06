@@ -29,7 +29,7 @@ namespace {
 FrameParser parser;
 Safety safety;
 StepControl steppers;
-Trigger trigger;
+TriggerServo trigger;
 
 uint32_t last_status_ms = 0;
 

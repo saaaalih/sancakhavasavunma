@@ -9,7 +9,9 @@
 // KARAR (2026-08-06): burst/cooldown KARAR mantığı beyindedir; burada yalnızca
 // donanımsal emniyet vardır: TRIGGER_MAX_ON_MS'ten uzun basılı kalamaz ve
 // fire(true) sürekli tazelenmek zorundadır (beyin komutu kesilirse tetik düşer).
-class Trigger {
+// Not: Sınıf adı "Trigger" olamaz — ProtocolDef.h'teki MsgType::Trigger
+// enumeratörü (kapsamsız enum) ile çakışır.
+class TriggerServo {
 public:
     void begin() {
         servo_.attach(PIN_TRIGGER_SERVO);
