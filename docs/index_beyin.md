@@ -3,6 +3,18 @@
 > Beyin katmanındaki (görüntü işleme HARİÇ — o `index_goruntu_isleme.md`'de) her modül/fonksiyonun indexi.
 > **GERÇEK KOD VAR:** arkadaşın reposu `depo/SOURCE_part01-02.txt` içinde (`raspi/` klasörü).
 
+## YENİ KOD — beyin/ (bizim yazdığımız, 2026-08-06)
+
+| Modül | Dosyalar | Ne yapıyor |
+|---|---|---|
+| `ballistics` | `src/ballistics.cpp` + `include/sancak/ballistics.hpp` | Saf fonksiyonlar: `timeOfFlight`, `gravityDropM` (0.5·g·t²), `parallaxOffsetM` (zeroing'e göre işaretli), `leadOffsetPx` (hız×ToF), `metersToPixels` (pinhole). LUT taşınacak (TODO) |
+| `ITransport` / `openSerialPort` | `serial_transport.{hpp,cpp}` | Bayt taşıma soyutlaması. Linux: termios raw 8N1 non-blocking; diğer platformda nullptr (testler FakeTransport kullanır) |
+| `UartLink` | `uart_link.{hpp,cpp}` | Mega bağlantı yöneticisi: sendAim/sendTrigger/sendSafeLock; `poll()` Status çerçevelerini işler (megaReady/homingActive/faulted/estopped); `tick()` **keepalive** — en geç 100ms'de bir gönderim (Mega'nın 300ms bekçisini doyurur; Aim yoksa zararsız Trigger(0), aktif atış varsa Trigger(1) tazelenir). Status kesilirse 500ms'de `connected()=false` |
+| Testler | `tests/` — 16 Catch2 testi | balistik(5) + ortak protokol(2) + **UartLink(9)**: el sıkışma (homing→ready), status timeout, fault/estop bitleri, keepalive zamanlaması, resync, kapalı transport |
+
+El sıkışma deseni (pipeline döngüsü): `link.poll(now)` → `if (link.megaReady(now)) link.sendAim(...)` → `link.tick(now)`.
+Mega homing'deyken Aim gönderilmez (Mega zaten yok sayar — çifte koruma).
+
 ## GERÇEK KOD — arkadaşın repo'sundaki raspi/ modülleri
 
 | Modül | Dosyalar | Ne yapıyor |

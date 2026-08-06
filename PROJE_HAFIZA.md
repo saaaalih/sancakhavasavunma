@@ -152,6 +152,14 @@ sancak/
 
 ## 8. Oturum Günlüğü
 
+### 2026-08-06 — Oturum 5 (UartLink)
+- **`ortak/protocol/StatusBits.h`** eklendi: error_code bitleri tek kaynak (Mega Safety + beyin UartLink aynı sabitleri kullanıyor)
+- **Beyin `UartLink` modülü yazıldı:** ITransport soyutlaması (Linux termios / test FakeTransport),
+  sendAim/Trigger/SafeLock, Status izleme (megaReady/homingActive/faulted), **100ms keepalive**
+  (Mega'nın 300ms bekçisini doyurur; Aim yokken zararsız Trigger(0), atış aktifken Trigger(1) tazeleme)
+- 9 yeni Catch2 testi → beyin toplam **16/16 geçti**; Mega derlemesi StatusBits sonrası doğrulandı ✅
+- Kullanım deseni: `poll(now)` → `megaReady(now) && sendAim(...)` → `tick(now)`
+
 ### 2026-08-06 — Oturum 4 (homing + GitHub)
 - Repo GitHub'a bağlandı ve push edildi: https://github.com/saaaalih/sancakhavasavunma (private)
 - **Homing rutini yazıldı** (`gomulu/src/homing.h`): engellemesiz durum makinesi, TILT→PAN sırası,

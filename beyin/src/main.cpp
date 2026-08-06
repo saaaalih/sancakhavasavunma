@@ -6,7 +6,7 @@
 //  [ ] YoloDetector / BalloonSegmentor / TargetTracker (görüntü işleme; önce Python prototipte doğrulanacak)
 //  [ ] CombatStateMachine → KTR'deki 6 duruma genişletilecek (Idle/Searching/Tracking/Engaging/Firing/SafeLock)
 //  [ ] TriggerController → burst/cooldown karar mantığı BURADA (Mega'da yalnız donanımsal emniyet)
-//  [ ] UartLink → ortak/protocol (FrameParser) ile Mega haberleşmesi
+//  [x] UartLink → ortak/protocol ile Mega haberleşmesi (keepalive + Status izleme)
 //  [ ] SNK1 UDP video + SNK2 TCP telemetri + heartbeat (500ms/1500ms)
 //  [ ] Sentinel Watchdog (SCHED_FIFO)
 

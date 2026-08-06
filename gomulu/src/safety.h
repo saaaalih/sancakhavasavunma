@@ -2,6 +2,8 @@
 
 #include <Arduino.h>
 
+#include "protocol/StatusBits.h"
+
 #include "config.h"
 
 // Emniyet katmanı — "Aptal Aktüatör Prensibi":
@@ -49,11 +51,11 @@ public:
 
     uint16_t errorCode() const {
         uint16_t e = 0;
-        if (estop_flag_) e |= 0x0001;
-        if (comms_lost_) e |= 0x0002;
-        if (soft_lock_) e |= 0x0004;
-        if (limitPanMin() || limitPanMax()) e |= 0x0008;
-        if (limitTiltMin() || limitTiltMax()) e |= 0x0010;
+        if (estop_flag_) e |= statusbits::kEstop;
+        if (comms_lost_) e |= statusbits::kCommsLost;
+        if (soft_lock_) e |= statusbits::kSoftLock;
+        if (limitPanMin() || limitPanMax()) e |= statusbits::kLimitPan;
+        if (limitTiltMin() || limitTiltMax()) e |= statusbits::kLimitTilt;
         return e;
     }
 

@@ -34,10 +34,6 @@ namespace {
 
 enum class SysState : uint8_t { Homing, Ready, Fault };
 
-// Status paketindeki error_code bitleri (Safety::errorCode üstüne):
-constexpr uint16_t ERR_HOMING_ACTIVE = 0x0020;
-constexpr uint16_t ERR_FAULT = 0x0040;
-
 FrameParser parser;
 Safety safety;
 StepControl steppers;
@@ -93,8 +89,8 @@ void sendStatus(uint32_t now) {
     StatusPayload s;
     s.system_ok = (sys_state == SysState::Ready && safety.fireAllowed()) ? 1 : 0;
     s.error_code = safety.errorCode();
-    if (sys_state == SysState::Homing) s.error_code |= ERR_HOMING_ACTIVE;
-    if (sys_state == SysState::Fault) s.error_code |= ERR_FAULT;
+    if (sys_state == SysState::Homing) s.error_code |= statusbits::kHomingActive;
+    if (sys_state == SysState::Fault) s.error_code |= statusbits::kFault;
 
     uint8_t buf[sizeof(StatusPayload) + 6];
     const size_t n = FrameParser::buildFrame(
