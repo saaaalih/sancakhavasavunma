@@ -152,6 +152,20 @@ sancak/
 
 ## 8. Oturum Günlüğü
 
+### 2026-08-06 — Oturum 6 (Combat Pipeline)
+- **Beyin pipeline'ı yazıldı** (görüntü katmanından bağımsız — TargetSnapshot listesi tüketir):
+  - `combat_types.hpp`: tipler + PipelineCfg::defaults() (KTR Aşama-3 menzil/öncelik kuralları)
+  - `TriggerDiscipline`: 15px/150ms sönümleme kapısı (header-only, FPS bağımsız)
+  - `CombatStateMachine`: KTR 6 durum + imha değerlendirmesi + SafeLock kalıcılığı;
+    **bulunan tasarım hatası:** sönümleme sayacı Engaging'e girişte değil sonraki karede başlıyordu → düzeltildi
+  - `CombatPipeline`: nişan çözümü (lead + 0.5gt² düşüş − paralaks, px→deg), çift katman geofence
+    (hareket kelepçesi + 5° dar atış alanı fire-inhibit), 500ms kare bekçisi → SafeLock, keepalive
+- Testler 16→**33/33** (durum makinesi 10 + pipeline entegrasyon 7); FakeTransport `tests/fake_transport.hpp`'ye çıkarıldı
+- `main.cpp` artık donanımsız simülasyon demosu: yaklaşan drone senaryosunda IDLE→SEARCHING→TRACKING→
+  ENGAGING(15m'de)→FIRING doğru sırayla gözlendi
+- **Açık borç:** Mega'dan açı geri beslemesi yok (açık döngü nişan) — StatusPayload'a pozisyon eklemek
+  protokol genişletmesi gerektirir (ProtocolDef.h iki tarafta birden değişmeli)
+
 ### 2026-08-06 — Oturum 5 (UartLink)
 - **`ortak/protocol/StatusBits.h`** eklendi: error_code bitleri tek kaynak (Mega Safety + beyin UartLink aynı sabitleri kullanıyor)
 - **Beyin `UartLink` modülü yazıldı:** ITransport soyutlaması (Linux termios / test FakeTransport),

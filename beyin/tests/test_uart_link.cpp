@@ -4,87 +4,15 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <cstring>
-#include <deque>
 #include <vector>
 
 #include "protocol/StatusBits.h"
 
+#include "fake_transport.hpp"
 #include "sancak/uart_link.hpp"
 
 using namespace sancak;
-
-namespace {
-
-class FakeTransport final : public ITransport {
-public:
-    bool isOpen() const override { return open_; }
-
-    size_t read(uint8_t* buf, size_t max_len) override {
-        size_t n = 0;
-        while (n < max_len && !rx_.empty()) {
-            buf[n++] = rx_.front();
-            rx_.pop_front();
-        }
-        return n;
-    }
-
-    bool write(const uint8_t* data, size_t len) override {
-        tx_.insert(tx_.end(), data, data + len);
-        return true;
-    }
-
-    // Test yardımcıları
-    void queueStatus(uint8_t ok, uint16_t err) {
-        StatusPayload s{};
-        s.system_ok = ok;
-        s.error_code = err;
-        uint8_t buf[64];
-        const size_t n = FrameParser::buildFrame(
-            buf, sizeof(buf), MsgType::Status,
-            reinterpret_cast<const uint8_t*>(&s), sizeof(s));
-        rx_.insert(rx_.end(), buf, buf + n);
-    }
-
-    void queueGarbage() {
-        const uint8_t junk[] = {0x00, 0x55, 0x13, 0xAA, 0xFF, 0x42};
-        rx_.insert(rx_.end(), junk, junk + sizeof(junk));
-    }
-
-    // Mega gibi tx akışını çöz: gönderilen çerçeve tiplerini sırayla döndür
-    std::vector<uint8_t> drainSentTypes() {
-        FrameParser p;
-        std::vector<uint8_t> types;
-        for (uint8_t b : tx_) {
-            if (p.feed(b, 0)) {
-                types.push_back(p.frame().type);
-                last_frames_.push_back(p.frame());
-                p.consume();
-            }
-        }
-        tx_.clear();
-        return types;
-    }
-
-    std::vector<FrameParser::Frame> last_frames_;
-    bool open_ = true;
-
-private:
-    std::deque<uint8_t> rx_;
-    std::vector<uint8_t> tx_;
-};
-
-// UartLink'e sahte taşıma verip ham işaretçiyi elde tut
-struct Rig {
-    Rig() {
-        auto t = std::make_unique<FakeTransport>();
-        fake = t.get();
-        link = std::make_unique<UartLink>(std::move(t));
-    }
-    FakeTransport* fake;
-    std::unique_ptr<UartLink> link;
-};
-
-}  // namespace
+using Rig = sancak::test::LinkRig;
 
 TEST_CASE("sendAim dogru cerceve uretir") {
     Rig r;

@@ -10,10 +10,15 @@
 | `ballistics` | `src/ballistics.cpp` + `include/sancak/ballistics.hpp` | Saf fonksiyonlar: `timeOfFlight`, `gravityDropM` (0.5·g·t²), `parallaxOffsetM` (zeroing'e göre işaretli), `leadOffsetPx` (hız×ToF), `metersToPixels` (pinhole). LUT taşınacak (TODO) |
 | `ITransport` / `openSerialPort` | `serial_transport.{hpp,cpp}` | Bayt taşıma soyutlaması. Linux: termios raw 8N1 non-blocking; diğer platformda nullptr (testler FakeTransport kullanır) |
 | `UartLink` | `uart_link.{hpp,cpp}` | Mega bağlantı yöneticisi: sendAim/sendTrigger/sendSafeLock; `poll()` Status çerçevelerini işler (megaReady/homingActive/faulted/estopped); `tick()` **keepalive** — en geç 100ms'de bir gönderim (Mega'nın 300ms bekçisini doyurur; Aim yoksa zararsız Trigger(0), aktif atış varsa Trigger(1) tazelenir). Status kesilirse 500ms'de `connected()=false` |
-| Testler | `tests/` — 16 Catch2 testi | balistik(5) + ortak protokol(2) + **UartLink(9)**: el sıkışma (homing→ready), status timeout, fault/estop bitleri, keepalive zamanlaması, resync, kapalı transport |
+| `combat_types` | `include/sancak/combat_types.hpp` | CombatState (7 durum), TargetClass/Affiliation, TargetSnapshot (görü katmanı→pipeline arayüzü), GeofenceCfg (çift katman: hareket + fire_margin_deg dar atış alanı), TriggerCfg, PipelineCfg (+KTR Aşama-3 varsayılan menzil kuralları). **İşaret kuralları başlıkta:** görüntü y aşağı, tilt yukarı pozitif |
+| `TriggerDiscipline` | `include/sancak/trigger_discipline.hpp` (header-only) | Sönümleme kapısı: sapma ≤15px kesintisiz 150ms → ateş onayı; sapma aşarsa sayaç sıfırlanır. FPS bağımsız (ms sayar) |
+| `CombatStateMachine` | `combat_state_machine.{hpp,cpp}` | KTR 6 durum: Idle→Searching→Tracking→Engaging→Firing(500ms)→Cooldown(1000ms)→imha değerlendirmesi (hedef listede yoksa Searching, varsa Tracking). Hedef seçimi: öncelik→mesafe, dost asla; Unknown izlenir angaje edilmez; coasting hedefe ateş yok; **sönümleme sayacı angajman ANINDA başlar**. SafeLock kalıcı + locked_id temizlenir (Phantom Movement) |
+| `CombatPipeline` | `combat_pipeline.{hpp,cpp}` | Orkestrasyon: link.poll → kare bekçisi (500ms) → SM → nişan çözümü (`solveAim`: piksel sapma + lead + yerçekimi düşüşü − paralaks → derece → geofence kelepçe) → sendAim/sendTrigger (atış alanı kontrolüyle) → keepalive. **Açık döngü:** mevcut açı = son komut (Mega'dan açı geri beslemesi TODO — protokol genişletmesi) |
+| Testler | `tests/` — **33 Catch2 testi** | balistik(5) + protokol(2) + UartLink(9) + **durum makinesi(10)** + **pipeline entegrasyon(7)**: tam angajman dizisi, dost koruması, menzil penceresi, öncelik, coasting, sönümleme sıfırlama, SafeLock kalıcılığı, geofence kelepçe, kare bekçisi, Mega E-Stop tepkisi |
+| Simülasyon | `src/main.cpp` | Donanımsız demo: SimMegaTransport (100ms'de Status ok=1) + yaklaşan düşman drone senaryosu; durum geçişlerini ve atışı konsola basar |
 
 El sıkışma deseni (pipeline döngüsü): `link.poll(now)` → `if (link.megaReady(now)) link.sendAim(...)` → `link.tick(now)`.
-Mega homing'deyken Aim gönderilmez (Mega zaten yok sayar — çifte koruma).
+Mega homing'deyken Aim gönderilmez (Mega zaten yok sayar — çifte koruma). Pipeline'da Mega hazır değilse otonom angajman kapalı sayılır.
 
 ## GERÇEK KOD — arkadaşın repo'sundaki raspi/ modülleri
 

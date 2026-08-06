@@ -24,6 +24,8 @@ target_include_directories(sancak_ortak INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/..
 # Çekirdek kütüphane (saf mantık: balistik, durum makinesi — donanımsız test edilebilir)
 add_library(sancak_core
     src/ballistics.cpp
+    src/combat_pipeline.cpp
+    src/combat_state_machine.cpp
     src/serial_transport.cpp
     src/uart_link.cpp
 )
@@ -57,6 +59,8 @@ if(SANCAK_BUILD_TESTS)
     enable_testing()
     add_executable(sancak_tests
         tests/test_ballistics.cpp
+        tests/test_combat_pipeline.cpp
+        tests/test_combat_state_machine.cpp
         tests/test_frame_parser.cpp
         tests/test_uart_link.cpp
     )
